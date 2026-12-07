@@ -47781,7 +47781,7 @@
       },
       "commands": [
         {
-          "datereg": "- ответом / id / @username / get account registration date"
+          "datereg": "- reply / id / @username / get account registration date"
         },
         {
           "datereg": "get account registration date via inline"
@@ -47792,7 +47792,7 @@
           "name": "datereg",
           "original_name": "dateregcmd",
           "description": {
-            "default": "- ответом / id / @username / get account registration date"
+            "default": "- reply / id / @username / get account registration date"
           },
           "cmd_names": {},
           "aliases": [],
@@ -47830,7 +47830,7 @@
         "usage": "<emoji document_id=5210952531676504517>❌</emoji> <b>Reply to user or specify ID / @username</b>",
         "not_found": "<emoji document_id=5210952531676504517>❌</emoji> <b>User not found</b>",
         "check_id": "Check ID",
-        "report": "<tg-emoji emoji-id=5359316344351270996>🫤</tg-emoji> <b>Telegram account age</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Estimated registration: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Estimated age: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Estimated range: {min_date} – {max_date}\nUncertainty: ±{days} {days_unit}.",
+        "main_msg": "<tg-emoji emoji-id=5958376256788502078>⭐️</tg-emoji> <b>Telegram account age</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Estimated registration: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Estimated age: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Estimated range: {min_date} – {max_date}\nUncertainty: ±{days} {days_unit}.",
         "years": "year|years",
         "months": "month|months",
         "days": "day|days",
@@ -47840,7 +47840,7 @@
         "usage_ru": "<emoji document_id=5210952531676504517>❌</emoji> <b>Ответьте на сообщение пользователя или укажите ID / @username</b>",
         "not_found_ru": "<emoji document_id=5210952531676504517>❌</emoji> <b>Пользователь не найден</b>",
         "check_id_ru": "Проверить ID",
-        "report_ru": "<tg-emoji emoji-id=5359316344351270996>🫤</tg-emoji> <b>Возраст Telegram аккаунта</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Примерная регистрация: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Примерный возраст: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Примерный диапазон: {min_date} - {max_date}\nПогрешность: ±{days} {days_unit}.",
+        "main_msg_ru": "<tg-emoji emoji-id=5958376256788502078>⭐️</tg-emoji> <b>Возраст Telegram аккаунта</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Примерная регистрация: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Примерный возраст: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Примерный диапазон: {min_date} - {max_date}\nПогрешность: ±{days} {days_unit}.",
         "years_ru": "год|года|лет",
         "months_ru": "месяц|месяца|месяцев",
         "days_ru": "день|дня|дней",
@@ -85306,6 +85306,6 @@
   },
   "meta": {
     "total_modules": 1009,
-    "generated_at": "2026-11-24T07:52:08.966455"
+    "generated_at": "2026-12-07T05:35:40.112115"
   }
 }
