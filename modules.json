@@ -47781,7 +47781,7 @@
       },
       "commands": [
         {
-          "datereg": "- ответом / id / @username / get account registration date"
+          "datereg": "- reply / id / @username / get account registration date"
         },
         {
           "datereg": "get account registration date via inline"
@@ -47792,7 +47792,7 @@
           "name": "datereg",
           "original_name": "dateregcmd",
           "description": {
-            "default": "- ответом / id / @username / get account registration date"
+            "default": "- reply / id / @username / get account registration date"
           },
           "cmd_names": {},
           "aliases": [],
@@ -47830,7 +47830,7 @@
         "usage": "<emoji document_id=5210952531676504517>❌</emoji> <b>Reply to user or specify ID / @username</b>",
         "not_found": "<emoji document_id=5210952531676504517>❌</emoji> <b>User not found</b>",
         "check_id": "Check ID",
-        "report": "<tg-emoji emoji-id=5359316344351270996>🫤</tg-emoji> <b>Telegram account age</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Estimated registration: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Estimated age: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Estimated range: {min_date} – {max_date}\nUncertainty: ±{days} {days_unit}.",
+        "main_msg": "<tg-emoji emoji-id=5958376256788502078>⭐️</tg-emoji> <b>Telegram account age</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Estimated registration: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Estimated age: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Estimated range: {min_date} – {max_date}\nUncertainty: ±{days} {days_unit}.",
         "years": "year|years",
         "months": "month|months",
         "days": "day|days",
@@ -47840,7 +47840,7 @@
         "usage_ru": "<emoji document_id=5210952531676504517>❌</emoji> <b>Ответьте на сообщение пользователя или укажите ID / @username</b>",
         "not_found_ru": "<emoji document_id=5210952531676504517>❌</emoji> <b>Пользователь не найден</b>",
         "check_id_ru": "Проверить ID",
-        "report_ru": "<tg-emoji emoji-id=5359316344351270996>🫤</tg-emoji> <b>Возраст Telegram аккаунта</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Примерная регистрация: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Примерный возраст: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Примерный диапазон: {min_date} - {max_date}\nПогрешность: ±{days} {days_unit}.",
+        "main_msg_ru": "<tg-emoji emoji-id=5958376256788502078>⭐️</tg-emoji> <b>Возраст Telegram аккаунта</b>\n\n<b>{name}</b><tg-emoji emoji-id=5226513232549664618>🔢</tg-emoji> ID: <code>{user_id}</code>\n<tg-emoji emoji-id=5258105663359294787>🗓</tg-emoji> Примерная регистрация: <b>{date}</b>\n<tg-emoji emoji-id=5258419835922030550>🕔</tg-emoji> Примерный возраст: <b>{age}</b>\n\n<tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji> Примерный диапазон: {min_date} - {max_date}\nПогрешность: ±{days} {days_unit}.",
         "years_ru": "год|года|лет",
         "months_ru": "месяц|месяца|месяцев",
         "days_ru": "день|дня|дней",
@@ -48023,6 +48023,97 @@
       },
       "has_on_load": false,
       "has_on_unload": false,
+      "class_cmd_names": {}
+    },
+    "SunnexGB/Heroku-Modules/dcdl.py": {
+      "name": "dcdl",
+      "description": "Adult video downloader...",
+      "cls_doc": {},
+      "meta": {
+        "pic": "https://github.com/SunnexGB/Heroku-Modules/blob/main/Assets/dcdl/dcdl.png?raw=true",
+        "banner": "https://github.com/SunnexGB/Heroku-Modules/blob/main/Assets/dcdl/dcdl.png?raw=true",
+        "developer": "@H_SunMods",
+        "fhsdesc": "Downloader, Porn, Загрузчик, порно, 18+"
+      },
+      "commands": [
+        {
+          "dcdl": "Open dl-panel"
+        }
+      ],
+      "new_commands": [
+        {
+          "name": "dcdl",
+          "original_name": "dcdl",
+          "description": {
+            "default": "Open dl-panel"
+          },
+          "cmd_names": {},
+          "aliases": [],
+          "usage": null,
+          "inline": false,
+          "is_inline_handler": false,
+          "decorators": []
+        }
+      ],
+      "inline_handlers": [],
+      "strings": {
+        "name": "dcdl",
+        "preview_win": "<blockquote><img src=\"{url}\"/></blockquote>",
+        "form_placeholder": "🪐",
+        "progress_blank": "ㅤ",
+        "progress_percent": "{percent}%",
+        "input_link": "Send the video link",
+        "input_folder": "Send the download folder path",
+        "empty_value": "-",
+        "unknown": "Unknown",
+        "yes_value": "Yes",
+        "no_value": "No",
+        "speed_value": "{value} MB/s",
+        "size_megabytes": "{value} MB",
+        "size_gigabytes": "{value} GB",
+        "size_progress": "{done} / {total}",
+        "state_idle": "Download status will be displayed here",
+        "state_checking": "Checking...",
+        "state_connection": "Connection...",
+        "state_info": "Getting info...",
+        "state_ready": "Video is ready!",
+        "state_downloading": "Downloading video...",
+        "state_sending": "Sending...",
+        "state_sent": "Done <3",
+        "state_saved": "Video downloaded: {path}",
+        "state_aborted": "Download aborted",
+        "state_error": "Error: {error}",
+        "toast_no_link": "Insert a link first",
+        "toast_busy": "A task is already running",
+        "toast_nothing_to_stop": "Nothing to stop",
+        "toast_history_cleared": "History cleared",
+        "cfg_download_folder": "Download folder",
+        "error_unsupported": "Downloads are only available from {sites}",
+        "error_extract": "Video extraction error",
+        "log_probe_failed": "Video info probe failed",
+        "log_failed": "Download failed",
+        "version_name": "Version: {version}",
+        "cfg_keep_on_disk": "Keep downloaded files on disk after sending to chat",
+        "cfg_save_history": "Save links of checked videos to the history",
+        "header": "<tg-button-row align=\"right\"><tg-button type=\"callback_data\" data=\"dcdl_{close_action}\"><tg-emoji emoji-id=5778527486270770928>❌</tg-emoji></tg-button></tg-button-row>\n<aside><b>{title}</b><cite>{version_name}</cite></aside>",
+        "controls_idle": "<tg-button-row align=\"center\"><tg-button type=\"callback_data\" data=\"dcdl_download\">Download</tg-button><tg-button type=\"callback_data\" data=\"dcdl_stop\"><tg-emoji emoji-id=6028103526125672747>⬜️</tg-emoji></tg-button><tg-button type=\"callback_data\" data=\"dcdl_settings\"><tg-emoji emoji-id=5870982283724328568>⚙️</tg-emoji></tg-button></tg-button-row>",
+        "controls_busy": "<tg-button-row align=\"center\"><tg-button type=\"callback_data\" data=\"dcdl_stop\"><tg-emoji emoji-id=6028103526125672747>⬜️</tg-emoji></tg-button><tg-button type=\"callback_data\" data=\"dcdl_settings\"><tg-emoji emoji-id=5870982283724328568>⚙️</tg-emoji></tg-button></tg-button-row>",
+        "main": "{header}\n{preview_win}\n<tg-button-row><tg-button type=\"switch_inline_query_current_chat\" query=\"{link_query}\"><tg-emoji emoji-id=6021344879689341042>⛓️</tg-emoji>Insert link to video</tg-button></tg-button-row>\n<table><tr><td align=\"center\" valign=\"middle\"><tg-emoji emoji-id=5872771279337033184>⬇️</tg-emoji></td><td><b>{headline}</b><br>{status}</td></tr></table>\n<tg-button-row><tg-button type=\"copy_text\" text=\"{progress_percent}\">{progress_percent}</tg-button></tg-button-row>\n<p></p>\n<table bordered compact><tr><th align=\"center\" valign=\"middle\">Speed<br>{speed}</th><th align=\"center\" valign=\"middle\">Max speed<br>{max_speed}</th><th align=\"center\" valign=\"middle\">Size<br>{size}</th></tr><tr><th align=\"center\" valign=\"middle\">Quality<br>{quality}</th><th align=\"center\" valign=\"middle\">FPS<br>{fps}</th><th align=\"center\" valign=\"middle\">Duration<br>{duration}</th></tr></table>\n<p></p>\n{controls}",
+        "confirm": "{header}\n<aside><b>Download confirmation</b></aside>\n<p>The file size is about <b>{size}</b>.<br>Videos can be very large and may fill up your disk.<br>Do you want to download it?</p>\n<tg-button-row align=\"center\"><tg-button type=\"callback_data\" data=\"dcdl_confirm\" style=\"success\">Yes, download</tg-button><tg-button type=\"callback_data\" data=\"dcdl_cancel\" style=\"danger\">Cancel</tg-button></tg-button-row>",
+        "fragments": "{header}\n<aside><b>Download stopped</b></aside>\n<p>Delete the downloaded fragments of the video?</p>\n<tg-button-row align=\"center\"><tg-button type=\"callback_data\" data=\"dcdl_delete\" style=\"danger\">Yes, delete</tg-button><tg-button type=\"callback_data\" data=\"dcdl_keep\">No, keep</tg-button></tg-button-row>",
+        "settings": "{header}\n<aside><b>Settings</b></aside>\n<table bordered><tr><th valign=\"middle\"><tg-emoji emoji-id=5776213190387961618>🕓</tg-emoji>History</th><th align=\"right\" valign=\"middle\"><tg-button type=\"callback_data\" data=\"dcdl_toggle_history\">{history_state}</tg-button></th></tr><tr><th valign=\"middle\"><tg-emoji emoji-id=5870570722778156940>📁</tg-emoji>The path of saved videos</th><th align=\"right\" valign=\"middle\"><tg-button type=\"switch_inline_query_current_chat\" query=\"{folder_query}\">{folder}</tg-button></th></tr><tr><th valign=\"middle\"><tg-emoji emoji-id=5870982283724328568>⚙️</tg-emoji>Keep on disk</th><th align=\"right\" valign=\"middle\"><tg-button type=\"callback_data\" data=\"dcdl_toggle_keep\">{keep}</tg-button></th></tr></table>\n<p></p>\n<tg-button-row><tg-button type=\"callback_data\" data=\"dcdl_info\"><tg-emoji emoji-id=5258503720928288433>ℹ️</tg-emoji></tg-button><tg-button type=\"callback_data\" data=\"dcdl_history\"><tg-emoji emoji-id=6021620268697393273>ℹ️</tg-emoji></tg-button><tg-button type=\"callback_data\" data=\"dcdl_clear\"><tg-emoji emoji-id=6021413766669801212>🗑</tg-emoji></tg-button></tg-button-row>\n<p></p>\n<aside><b>Social</b></aside>\n<p></p>\n<tg-button-row><tg-button type=\"url\" url=\"https://www.tiktok.com/@dinger_jc\"><tg-emoji emoji-id=5280662183057825163>🎥</tg-emoji></tg-button><tg-button type=\"url\" url=\"https://t.me/Jitus_Circus\"><tg-emoji emoji-id=5296432770392791386>✈️</tg-emoji></tg-button><tg-button type=\"url\" url=\"https://github.com/Dinger-JC/Deubaso-Composifity\"><tg-emoji emoji-id=4961044117187462239>🐙</tg-emoji></tg-button></tg-button-row>",
+        "info": "{header}\n<aside><b>Info</b></aside>\n<aside>Deubaso Composifity is Copyright © 2026 by Dinger_JC, All rights reserved<br><br>This is a modern app for downloading videos from 18+ websites. It downloads videos and previews in the best quality.<br><br>You have the right to use and make unlimited copies of this application. The author does not provide or imply any guarantees. The author is not responsible for data loss, damages, loss of profits, or any other type of loss resulting from the use or inability to use this application.<br><br>Any suggestions, requests, or comments are welcome!</aside>",
+        "history": "{header}\n<aside><b>History</b></aside>\n<blockquote><table bordered><tr><td>Date</td><td>Link</td></tr></table>\n{years}</blockquote>",
+        "history_empty": "History is empty",
+        "history_year": "<details><summary>🌎 <b>{year}</b></summary>{months}</details>",
+        "history_month": "<details><summary>🗓 <b>{month}</b></summary>{days}</details>",
+        "history_day": "<details><summary>📌 <b>{day}</b></summary><table bordered compact>{rows}</table></details>",
+        "history_row": "<tr><td align=\"center\" valign=\"middle\"><tg-emoji emoji-id=5776213190387961618>🕓</tg-emoji> {clock}</td><td align=\"center\" valign=\"middle\"><tg-button type=\"url\" url=\"{link}\">Link</tg-button></td></tr>",
+        "history_on": "Show<tg-emoji emoji-id=5341624059799034827>👩‍💻</tg-emoji>",
+        "history_off": "Hide"
+      },
+      "has_on_load": false,
+      "has_on_unload": true,
       "class_cmd_names": {}
     },
     "SunnexGB/Heroku-Modules/HerokuTime.py": {
@@ -85305,7 +85396,7 @@
     }
   },
   "meta": {
-    "total_modules": 1009,
-    "generated_at": "2026-11-24T07:52:08.966455"
+    "total_modules": 1010,
+    "generated_at": "2026-12-12T13:13:10.244493"
   }
 }
