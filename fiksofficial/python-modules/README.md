@@ -4,12 +4,14 @@
 ## Как установить модуль?
 Для начала надо добавить репозиторий
 ```
-.addrepo python-modules.vervel.app
+.addrepo https://raw.githubusercontent.com/fiksofficial/python-modules/main
 ```
 Потом пишете ```.dlm {название модуля}``` и вы успешно установили модуль.
 
 > [!TIP]
-> Если вы не хотите добавлять репозиторий то напишите ```.dlm python-modules.vervel.app/{название модуля}.py```
+> Без добавления репозитория: `.dlm https://raw.githubusercontent.com/fiksofficial/python-modules/main/{название модуля}.py`.
+
+Если установлены оба модуля GitHub, `.github` открывает мониторинг, а `.githubinfo username` показывает профиль пользователя.
 
 ### Список задач
 - [x] Попасть в FHeta
