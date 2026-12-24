@@ -1,7 +1,6 @@
 # На модуль распространяется лицензия "GNU General Public License v3.0"
 # https://github.com/all-licenses/GNU-General-Public-License-v3.0
 
-# scope: hikka_only
 # meta developer: @pymodule
 # meta fhsdesc: tool, tools, scanner, domain
 # requires: python-whois dnspython requests
@@ -15,6 +14,7 @@ import ssl
 from .. import loader, utils
 
 
+@loader.tds
 class DomainScannerMod(loader.Module):
     """Scan a domain / Сканирование домена"""
     strings = {
@@ -77,7 +77,7 @@ class DomainScannerMod(loader.Module):
         if not domain:
             return await utils.answer(message, self.strings("no_domain"))
 
-        await utils.answer(message, self.strings("scanning").format(domain))
+        await utils.answer(message, self.strings("scanning").format(utils.escape_html(domain)))
 
         result = []
 
@@ -188,4 +188,4 @@ class DomainScannerMod(loader.Module):
         else:
             result.append(self.strings("ports_fail"))
 
-        await utils.answer(message, "\n".join(result))
+        await utils.answer(message, utils.escape_html("\n".join(result)))

@@ -19,7 +19,7 @@ import aiohttp
 import logging
 import re
 
-from telethon import functions
+from herokutl import functions, errors
 from .. import loader, utils
 
 
@@ -35,6 +35,8 @@ class AiUsernameGen(loader.Module):
         "available_many": "✅ <b>Available usernames found (no auto-creation):</b>\n{}",
         "no_free": "😔 <b>No available usernames found. Try a different search!</b>",
         "error_ai": "❌ <b>Error requesting AI. Check your configuration.</b>",
+        "telegram_error": "Telegram could not check the usernames. Please try later.",
+        "create_error": "Telegram could not create public channels. Check your settings and channel limits.",
         "config_api_key": "Key API for AI (https://openrouter.ai/settings/keys)",
         "config_model": "Model AI for generation",
         "config_channel_title_prefix": "Prefix for channel title (use {username} to insert username)",
@@ -50,6 +52,8 @@ class AiUsernameGen(loader.Module):
         "available_many": "✅ <b>Доступные username найдены (автосоздание выключено):</b>\n{}",
         "no_free": "😔 <b>Свободных username не найдено. Попробуйте другой запрос!</b>",
         "error_ai": "❌ <b>Ошибка при запросе к AI. Проверьте конфигурацию.</b>",
+        "telegram_error": "Не удалось проверить имена в Telegram. Попробуйте позже.",
+        "create_error": "Не удалось создать публичные каналы. Проверьте настройки и лимиты Telegram.",
         "config_api_key": "Ключ API для AI (https://openrouter.ai/settings/keys)",
         "config_model": "Модель AI для генерации",
         "config_channel_title_prefix": "Префикс для заголовка канала (используйте {username} для вставки username)",
@@ -57,13 +61,13 @@ class AiUsernameGen(loader.Module):
         "config_autocreate_channels": "Автоматически создавать каналы с доступными username (True/False)",
     }
 
-    USERNAME_REGEX = re.compile(r'^[a-zA-Z][\w\d]{3,30}[a-zA-Z\d]$')
+    USERNAME_REGEX = re.compile(r'[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]')
 
     SYSTEM_PROMPT = (
         "Ты без дополнительных слов будешь придумывать ровно 10 уникальных username. "
         "Не меньше, не больше! После каждого username делай перенос строки. "
         "Не используй символ @. Условие: username должен состоять из 5 или более символов "
-        "и соответствовать паттерну [a-zA-Z][\\w\\d]{3,30}[a-zA-Z\\d]. "
+        "и соответствовать паттерну [a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]. "
         "Сделай их креативными и релевантными запросу."
     )
 
@@ -71,9 +75,9 @@ class AiUsernameGen(loader.Module):
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
                 "AI_KEY",
-                "your_token_here",
+                "",
                 lambda: self.strings["config_api_key"],
-                validator=loader.validators.String()
+                validator=loader.validators.Hidden()
             ),
             loader.ConfigValue(
                 "MODEL",
@@ -108,10 +112,13 @@ class AiUsernameGen(loader.Module):
         self.api_url = "https://openrouter.ai/api/v1/chat/completions"
 
     async def _query_ai(self, prompt: str) -> str | None:
+        key = (self.config["AI_KEY"] or "").strip()
+        if not key or key == "your_token_here" or not self.config["MODEL"].strip():
+            return None
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 headers = {
-                    "Authorization": f"Bearer {self.config['AI_KEY']}",
+                    "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json"
                 }
                 payload = {
@@ -125,33 +132,24 @@ class AiUsernameGen(loader.Module):
                 }
                 async with session.post(self.api_url, json=payload, headers=headers) as resp:
                     if resp.status != 200:
-                        self.logger.error(f"AI response status: {resp.status} - {await resp.text()}")
+                        self.logger.error("AI response status: %s", resp.status)
                         return None
                     res = await resp.json()
-                    if "choices" not in res or not res["choices"]:
-                        self.logger.error("Invalid AI response structure")
-                        return None
-                    return res["choices"][0]["message"]["content"].strip()
-        except Exception as e:
-            self.logger.error(f"AI request error: {e}")
+                    content = res["choices"][0]["message"]["content"]
+                    return content.strip() if isinstance(content, str) else None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, IndexError, KeyError) as e:
+            self.logger.error("AI request error: %s", type(e).__name__)
             return None
 
     async def _is_username_available(self, username: str) -> bool:
         try:
             return await self.client(functions.account.CheckUsernameRequest(username=username))
-        except Exception as e:
-            self.logger.error(f"Error checking username '{username}': {e}")
+        except (errors.UsernameInvalidError, errors.UsernameOccupiedError, errors.UsernamePurchaseAvailableError):
             return False
 
     async def get_available(self, usernames: list[str]) -> list[str]:
-        semaphore = asyncio.Semaphore(10)
-        async def check_one(u: str):
-            async with semaphore:
-                return u if await self._is_username_available(u) else None
-
-        tasks = [check_one(u) for u in usernames]
-        results = await asyncio.gather(*tasks)
-        return [r for r in results if r is not None]
+        checks = await asyncio.gather(*(self._is_username_available(u) for u in usernames))
+        return [u for u, available in zip(usernames, checks) if available]
 
     async def create_channels(self, usernames: list[str]) -> list[str]:
         semaphore = asyncio.Semaphore(3)
@@ -164,13 +162,10 @@ class AiUsernameGen(loader.Module):
         return [r for r in results if r is not None]
 
     async def _create_channel_with_username(self, username: str) -> str | None:
-        title = self.config["CHANNEL_TITLE_PREFIX"].format(username=username)
+        title = self.config["CHANNEL_TITLE_PREFIX"].replace("{username}", username)
         about = self.config["CHANNEL_ABOUT"]
-
+        channel = None
         try:
-            if not await self._is_username_available(username):
-                return None
-
             result = await self.client(functions.channels.CreateChannelRequest(
                 title=title,
                 about=about,
@@ -178,30 +173,33 @@ class AiUsernameGen(loader.Module):
             ))
             channel = result.chats[0]
 
-            await self.client(functions.channels.UpdateUsernameRequest(
+            if not await self.client(functions.channels.UpdateUsernameRequest(
                 channel=channel,
                 username=username
-            ))
+            )):
+                raise ValueError("Username not assigned")
 
             self.logger.info(f"Successfully created channel with username: {username}")
             return username
 
-        except Exception as e:
-            self.logger.error(f"Error creating channel for '{username}': {e}")
-            try:
-                if 'channel' in locals():
+        except (errors.RPCError, OSError, asyncio.TimeoutError, ValueError, IndexError) as e:
+            self.logger.error("Error creating channel for '%s': %s", username, e)
+            if channel is not None:
+                try:
                     await self.client(functions.channels.DeleteChannelRequest(channel=channel))
-            except:
-                pass
+                except (errors.RPCError, OSError, asyncio.TimeoutError, ValueError):
+                    self.logger.exception("Failed to remove unassigned channel %s", channel.id)
             return None
 
     def _filter_and_validate_usernames(self, ai_text: str) -> list[str]:
-        lines = [u.strip() for u in ai_text.splitlines() if u.strip()]
-        valid = []
-        for u in lines[:10]:
-            if len(u) >= 5 and self.USERNAME_REGEX.match(u):
-                valid.append(u)
-        return valid
+        valid = {}
+        for line in ai_text.splitlines():
+            username = line.strip().removeprefix("@")
+            if self.USERNAME_REGEX.fullmatch(username):
+                valid.setdefault(username.lower(), username)
+                if len(valid) == 10:
+                    break
+        return list(valid.values())
 
     @loader.command(ru_doc="— <запрос> Генерирует username по запросу и (опционально) создаёт каналы")
     async def genusercmd(self, message):
@@ -212,40 +210,25 @@ class AiUsernameGen(loader.Module):
 
         msg = await utils.answer(message, self.strings["checking"])
 
-        ai_text = await self._query_ai(user_query)
-        if not ai_text:
-            return await msg.edit(self.strings["error_ai"])
-
-        usernames = self._filter_and_validate_usernames(ai_text)
-        available = await self.get_available(usernames)
-
-        autocreate = self.config["AUTOCREATE_CHANNELS"]
-        created = []
-
-        if autocreate and available:
-            created = await self.create_channels(available)
-
-        if (autocreate and not created) or (not autocreate and not available):
-            retry_prompt = f"{user_query}. Придумай ещё 10 других уникальных username, строго по тем же правилам."
-            ai_text_retry = await self._query_ai(retry_prompt)
-            if ai_text_retry:
-                usernames_retry = self._filter_and_validate_usernames(ai_text_retry)
-                available_retry = await self.get_available(usernames_retry)
-
-                if autocreate:
-                    created = await self.create_channels(available_retry)
-                else:
-                    available = available_retry or available
-
-        if autocreate:
-            if created:
-                channels_list = "\n".join(f"• <code>t.me/{u}</code>" for u in created)
-                await msg.edit(self.strings["created_many"].format(channels_list))
-            else:
-                await msg.edit(self.strings["no_free"])
-        else:
+        for prompt in (user_query, f"{user_query}. Придумай ещё 10 других уникальных username, строго по тем же правилам."):
+            ai_text = await self._query_ai(prompt)
+            if not ai_text:
+                return await msg.edit(self.strings["error_ai"])
+            try:
+                available = await self.get_available(self._filter_and_validate_usernames(ai_text))
+            except (errors.RPCError, OSError, asyncio.TimeoutError):
+                return await msg.edit(self.strings["telegram_error"])
             if available:
-                avail_list = "\n".join(f"• <code>t.me/{u}</code>" for u in available)
-                await msg.edit(self.strings["available_many"].format(avail_list))
-            else:
-                await msg.edit(self.strings["no_free"])
+                break
+        else:
+            return await msg.edit(self.strings["no_free"])
+
+        if self.config["AUTOCREATE_CHANNELS"]:
+            available = await self.create_channels(available)
+            if not available:
+                return await msg.edit(self.strings["create_error"])
+            key = "created_many"
+        else:
+            key = "available_many"
+        links = "\n".join(f"• <code>t.me/{u}</code>" for u in available)
+        await msg.edit(self.strings[key].format(links))

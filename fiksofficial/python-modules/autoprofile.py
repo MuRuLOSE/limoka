@@ -4,11 +4,18 @@
 # meta developer: @pymodule
 # meta fhsdesc: tool, tools, user, profile
 
-from hikkatl.types import Message
-from telethon.tl.functions.account import UpdateProfileRequest
-from .. import loader, utils
 import asyncio
+import logging
 import random
+
+from herokutl.errors import FloodWaitError, RPCError
+from herokutl.tl.functions.account import UpdateProfileRequest
+from herokutl.tl.types import Message
+
+from .. import loader, utils
+
+
+_MAX_INTERVAL = 2**31 - 1
 
 
 @loader.tds
@@ -52,34 +59,59 @@ class AutoProfileMod(loader.Module):
 
     def __init__(self):
         self._task = None
-
-    async def client_ready(self, client, db):
-        self.client = client
-        self.db = db
-
+        self._ready = False
         self.config = loader.ModuleConfig(
-            "enabled", False, "Auto bio enabled",
-            "interval", 3600, "Interval in seconds",
-            "descriptions", [], "List of descriptions"
+            loader.ConfigValue(
+                "enabled", False, "Auto bio enabled",
+                validator=loader.validators.Boolean(), on_change=self._sync_task,
+            ),
+            loader.ConfigValue(
+                "interval", 3600, "Interval in seconds",
+                validator=loader.validators.Integer(minimum=1, maximum=_MAX_INTERVAL),
+                on_change=self._reschedule,
+            ),
+            loader.ConfigValue(
+                "descriptions", [], "List of descriptions",
+                validator=loader.validators.Series(loader.validators.String()),
+                on_change=self._sync_task,
+            ),
         )
 
-        if self.config["enabled"]:
-            self._task = asyncio.create_task(self._update_bio())
+    async def client_ready(self, client, db):
+        self._ready = True
+        self._sync_task()
 
-    async def _update_bio(self):
-        while self.config["enabled"]:
-            descs = self.config["descriptions"]
-            if not descs:
-                await self.client.send_message("me", self.strings("no_desc"))
+    def _reschedule(self):
+        self._sync_task(reset_timer=True)
+
+    def _sync_task(self, reset_timer=False):
+        if not self._ready:
+            return
+        active = self.config["enabled"] and self.config["descriptions"] and self.config["interval"]
+        if self._task and not self._task.done():
+            if active and not reset_timer:
                 return
+            self._task.cancel()
+            self._task = None
+        if active:
+            self._task = self.create_task(self._update_bio(reset_timer))
 
-            try:
-                new_bio = random.choice(descs)
-                await self.client(UpdateProfileRequest(about=new_bio[:70]))
-            except Exception as e:
-                await self.client.send_message("me", self.strings("error").format(str(e)))
-
+    async def _update_bio(self, reset_timer):
+        if reset_timer:
             await asyncio.sleep(self.config["interval"])
+        while self.config["enabled"] and self.config["descriptions"]:
+            delay = self.config["interval"]
+            new_bio = random.choice(self.config["descriptions"])
+            try:
+                await self.client(UpdateProfileRequest(about=new_bio[:70]))
+            except FloodWaitError as e:
+                delay = max(delay, e.seconds)
+            except (RPCError, OSError) as e:
+                try:
+                    await self.client.send_message("me", self.strings("error").format(utils.escape_html(e)))
+                except (RPCError, OSError):
+                    logging.exception("AutoProfile: could not report update error")
+            await asyncio.sleep(delay)
 
     @loader.command(
         ru_doc="Включить или отключить автоописание",
@@ -87,19 +119,16 @@ class AutoProfileMod(loader.Module):
     )
     async def autodesccmd(self, message: Message):
         """Toggle auto bio"""
-        arg = utils.get_args_raw(message)
+        arg = utils.get_args_raw(message).strip().lower()
         if arg not in ["on", "off"]:
             await utils.answer(message, self.strings("usage"))
             return
 
         enabled = arg == "on"
+        if enabled and not self.config["descriptions"]:
+            return await utils.answer(message, self.strings("no_desc"))
         self.config["enabled"] = enabled
-
-        if enabled:
-            self._task = asyncio.create_task(self._update_bio())
-            await utils.answer(message, self.strings("enabled"))
-        else:
-            await utils.answer(message, self.strings("disabled"))
+        await utils.answer(message, self.strings("enabled" if enabled else "disabled"))
 
     @loader.command(
         ru_doc="Добавить описание: .adddesc <текст>",
@@ -107,13 +136,13 @@ class AutoProfileMod(loader.Module):
     )
     async def adddesccmd(self, message: Message):
         """Add description"""
-        text = utils.get_args_raw(message)
+        text = utils.get_args_raw(message).strip()
         if not text:
             await utils.answer(message, self.strings("enter_text"))
             return
 
-        self.config["descriptions"].append(text)
-        await utils.answer(message, self.strings("desc_added").format(text))
+        self.config["descriptions"] = [*self.config["descriptions"], text]
+        await utils.answer(message, self.strings("desc_added").format(utils.escape_html(text)))
 
     @loader.command(
         ru_doc="Удалить описание по номеру: .deldesc <номер>",
@@ -121,8 +150,8 @@ class AutoProfileMod(loader.Module):
     )
     async def deldesccmd(self, message: Message):
         """Delete description"""
-        args = utils.get_args_raw(message)
-        if not args.isdigit():
+        args = utils.get_args_raw(message).strip()
+        if not args.isdecimal() or len(args) > 10:
             await utils.answer(message, self.strings("enter_number"))
             return
 
@@ -130,7 +159,8 @@ class AutoProfileMod(loader.Module):
         descs = self.config["descriptions"]
         if 0 <= index < len(descs):
             removed = descs.pop(index)
-            await utils.answer(message, self.strings("desc_removed").format(removed))
+            self.config["descriptions"] = descs
+            await utils.answer(message, self.strings("desc_removed").format(utils.escape_html(removed)))
         else:
             await utils.answer(message, self.strings("invalid_number"))
 
@@ -145,7 +175,7 @@ class AutoProfileMod(loader.Module):
             await utils.answer(message, self.strings("desc_empty"))
             return
 
-        text = "\n".join([f"{i + 1}. {d}" for i, d in enumerate(descs)])
+        text = "\n".join(f"{i}. {utils.escape_html(d)}" for i, d in enumerate(descs, 1))
         await utils.answer(message, self.strings("desc_list").format(text))
 
     @loader.command(
@@ -154,8 +184,8 @@ class AutoProfileMod(loader.Module):
     )
     async def setintervalcmd(self, message: Message):
         """Set update interval"""
-        args = utils.get_args_raw(message)
-        if not args.isdigit():
+        args = utils.get_args_raw(message).strip()
+        if not args.isdecimal() or len(args) > 10 or not 1 <= int(args) <= _MAX_INTERVAL:
             await utils.answer(message, self.strings("enter_interval"))
             return
 
