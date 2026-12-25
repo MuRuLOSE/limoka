@@ -1,13 +1,12 @@
 # На модуль распространяется лицензия "GNU General Public License v3.0"
 # https://github.com/all-licenses/GNU-General-Public-License-v3.0
 
-# scope: hikka_only
 # meta developer: @pymodule
 # meta fhsdesc: tool, tools, random
 
 from .. import loader, utils
 import random
-from hikkatl.types import Message
+from herokutl.tl.custom import Message
 
 @loader.tds
 class RandomizerMod(loader.Module):
@@ -41,4 +40,4 @@ class RandomizerMod(loader.Module):
             return
 
         result = random.choice(items)
-        await utils.answer(message, self.strings("result").format(result=result))
+        await utils.answer(message, self.strings("result").format(result=utils.escape_html(result)))

@@ -13,13 +13,18 @@
 # meta developer: @pymodule
 # requires: aiohttp
 
-import contextlib
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
+from html import escape
+from time import monotonic
 
 import aiohttp
+from herokutl.errors import RPCError, UserAlreadyParticipantError, UserNotParticipantError
+from herokutl.extensions import html
 from herokutl.tl.functions.channels import EditAdminRequest, InviteToChannelRequest
+from herokutl.tl.functions.messages import AddChatUserRequest, EditChatAdminRequest
 from herokutl.tl.types import Channel, Chat, ChatAdminRights, Message
 
 from .. import loader, utils
@@ -59,16 +64,11 @@ def _sanitize_body(text: str, max_len: int = 300) -> str:
     text = re.sub(r"<details[^>]*>.*?</details>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<summary[^>]*>.*?</summary>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<img[^>]*>", "", text, flags=re.IGNORECASE)
-    ALLOWED = {"b", "i", "u", "s", "code", "pre", "a", "blockquote", "tg-spoiler"}
-    text = re.sub(
-        r"<(/?)([a-zA-Z][a-zA-Z0-9]*)[^>]*>",
-        lambda m: m.group(0) if m.group(2).lower() in ALLOWED else "",
-        text,
-    )
+    text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if len(text) > max_len:
         text = text[:max_len].rstrip() + "…"
-    return text
+    return escape(text)
 
 
 @loader.tds
@@ -245,8 +245,8 @@ class GitHubMod(loader.Module):
             "Уведомления отправляются от имени бота."
         ),
         "enter_dest": (
-            "{icon} <b>Настройка {label_lc}а</b>\n\n"
-            "Введите <b>@username или ID</b> {label_lc}а.\n"
+            "{icon} <b>Настройка: {label}</b>\n\n"
+            "Введите <b>@username или ID</b>.\n"
             "Бот будет добавлен администратором автоматически."
         ),
         "dest_not_found": (
@@ -378,7 +378,7 @@ class GitHubMod(loader.Module):
         "btn_remove": "🗑 Удалить",
         "btn_enter_dest": "✏️ Ввести {label} username / ID",
         "btn_add_repo_confirm": "✏️ Добавить репозиторий",
-        "input_dest": "@username или ID {label}а",
+        "input_dest": "{label}: @username или ID",
         "input_repo": "owner/repo  (например: torvalds/linux)",
         "input_interval": "Интервал в секундах  (60 – 3600)",
         "input_token": "GitHub Personal Access Token",
@@ -415,210 +415,198 @@ class GitHubMod(loader.Module):
                 ),
             ),
         )
-        self._sessions: dict[str, aiohttp.ClientSession] = {}
-        self._seen: set[str] = set()   # дедупликация событий: "repo:type:id"
+        self._session = None
+        self._seen = {}
+        self._last_poll = {}
 
     async def client_ready(self):
-        raw = self.db.get("GitHubMod", "dests")
-        if raw is None:
-            self.db.set("GitHubMod", "dests", {})
-            return
-        if not isinstance(raw, dict):
-            self.db.set("GitHubMod", "dests", {})
-            return
-        migrated = {}
-        changed = False
-        for k, v in raw.items():
-            if isinstance(v, dict):
-                migrated[k] = v
-            else:
-                changed = True
-                logger.info("GitHubMod: dropping malformed dest entry %s=%r", k, v)
-        if changed:
-            self.db.set("GitHubMod", "dests", migrated)
+        raw = self.db.get("GitHubMod", "dests", {})
+        self._dests = {}
+        if isinstance(raw, dict):
+            for cid, dest in raw.items():
+                if not isinstance(dest, dict) or not re.fullmatch(r"-\d+", str(cid)):
+                    continue
+                if not isinstance(dest.get("repos"), dict):
+                    dest["repos"] = {}
+                else:
+                    dest["repos"] = {
+                        repo: state for repo, state in dest["repos"].items()
+                        if isinstance(state, dict) and self._valid_repo(repo)
+                    }
+                if not isinstance(dest.get("events"), list):
+                    dest["events"] = list(EVENT_LABELS)
+                else:
+                    dest["events"] = [event for event in EVENT_LABELS if event in dest["events"]]
+                interval = dest.get("interval")
+                if not isinstance(interval, int) or not 60 <= interval <= 3600:
+                    dest.pop("interval", None)
+                self._dests[str(cid)] = dest
 
     async def on_unload(self):
-        self.poller.stop()
-        for s in self._sessions.values():
-            with contextlib.suppress(Exception):
-                await s.close()
+        if self._session is not None:
+            await self._session.close()
 
-
-    def _get_dests(self) -> dict:
-        return self.db.get("GitHubMod", "dests", {})
-
-    def _save_dests(self, dests: dict):
-        self.db.set("GitHubMod", "dests", dests)
-
-
-    def _get_session(self, chat_id_str: str) -> aiohttp.ClientSession:
-        dest = self._get_dests().get(chat_id_str, {})
-        token = dest.get("token") or self.config["github_token"]
-        headers = dict(HEADERS_BASE)
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        s = self._sessions.get(chat_id_str)
-        if s and not s.closed:
-            s.headers.update(headers)
-            return s
-        s = aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=20))
-        self._sessions[chat_id_str] = s
-        return s
-
-    def _reset_session(self, chat_id_str: str):
-        s = self._sessions.pop(chat_id_str, None)
-        if s and not s.closed:
-            import asyncio
-            asyncio.ensure_future(s.close())
-
-
-    @staticmethod
-    def _to_bot_api_id(entity) -> int:
-        """Convert Telethon entity ID to Bot API format (-100XXXXXXXXX for channels/supergroups)."""
-        eid = entity.id
-        if isinstance(entity, (Channel, Chat)):
-            return int(f"-100{eid}")
-        return eid
+    def _save_dests(self):
+        self.db.set("GitHubMod", "dests", self._dests)
 
     async def _resolve_peer(self, peer_str: str):
         peer_str = peer_str.strip()
         try:
             ident = int(peer_str) if peer_str.lstrip("-").isdigit() else peer_str
             return await self._client.get_entity(ident)
-        except Exception:
+        except (ValueError, RPCError, OSError, asyncio.TimeoutError):
             return None
 
-    async def _invite_bot(self, peer) -> tuple[bool, str]:
+    async def _invite_bot(self, peer) -> bool:
         bot = self.inline.bot_username
+        broadcast = isinstance(peer, Channel) and peer.broadcast
         try:
-            await self._client(InviteToChannelRequest(peer, [bot]))
-        except Exception as e:
-            err = str(e).lower()
-            if "already" in err or "participant" in err:
-                pass
-            else:
-                return False, str(e)
+            try:
+                permissions = await self._client.get_permissions(peer, bot)
+                if permissions.is_admin and (not broadcast or permissions.post_messages):
+                    return True
+            except UserNotParticipantError:
+                try:
+                    if isinstance(peer, Chat):
+                        await self._client(AddChatUserRequest(peer.id, bot, fwd_limit=0))
+                    else:
+                        await self._client(InviteToChannelRequest(peer, [bot]))
+                except UserAlreadyParticipantError:
+                    pass
 
-        with contextlib.suppress(Exception):
-            await self._client(
-                EditAdminRequest(
-                    channel=peer,
-                    user_id=bot,
-                    admin_rights=ChatAdminRights(
-                        post_messages=True,
-                        edit_messages=True,
-                        delete_messages=True,
-                    ),
-                    rank="GitHub",
-                )
-            )
-        return True, ""
+            if isinstance(peer, Chat):
+                return await self._client(EditChatAdminRequest(peer.id, bot, is_admin=True))
+            rights = ChatAdminRights(post_messages=True) if broadcast else ChatAdminRights(other=True)
+            await self._client(EditAdminRequest(peer, bot, rights, rank="GitHub"))
+            return True
+        except (RPCError, ValueError, OSError, asyncio.TimeoutError) as e:
+            logger.warning("GitHubMod: bot setup failed in %s: %s", peer.id, e)
+            return False
 
-
-    async def _api_get(self, path: str, chat_id_str: str, extra_headers: dict | None = None) -> tuple[list | dict | None, bool]:
-        url = f"{GITHUB_API}{path}"
-        session = self._get_session(chat_id_str)
+    async def _api_get(self, path, chat_id_str, extra_headers=None, *, pagination=None):
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(headers=HEADERS_BASE, timeout=aiohttp.ClientTimeout(total=20))
+        dest = self._dests.get(chat_id_str)
+        if dest is None:
+            return None, None
+        token = dest.get("token") or self.config["github_token"]
+        headers = dict(extra_headers or {})
+        if token:
+            headers["Authorization"] = f"Bearer {token.strip()}"
         try:
-            async with session.get(url, headers=extra_headers) as resp:
-                if resp.status in (403, 429):
-                    reset = int(resp.headers.get("X-RateLimit-Reset", 0))
-                    dt = datetime.fromtimestamp(reset).strftime("%H:%M:%S") if reset else "?"
+            async with self._session.get(f"{GITHUB_API}{path}", headers=headers) as resp:
+                if resp.status == 429 or (resp.status == 403 and (
+                    resp.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in resp.headers
+                )):
+                    reset = resp.headers.get("X-RateLimit-Reset")
+                    dt = datetime.fromtimestamp(int(reset), timezone.utc).strftime("%H:%M:%S UTC") if reset else "—"
                     logger.warning("GitHubMod: rate limited (%s), resets %s", chat_id_str, dt)
-                    return None, True
-                if resp.status == 404:
-                    return None, False
+                    return None, dt
                 if resp.status != 200:
                     logger.warning("GitHubMod: %s → %s", path, resp.status)
-                    return None, False
-                return await resp.json(), False
-        except Exception:
-            logger.exception("GitHubMod: request failed %s", path)
-            return None, False
+                    return None, None
+                if pagination is not None:
+                    for rel in ("next", "last"):
+                        if rel in resp.links:
+                            pagination[rel] = int(resp.links[rel]["url"].query["page"])
+                return await resp.json(), None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            logger.warning("GitHubMod: request failed %s: %s", path, type(e).__name__)
+            return None, None
 
-    async def _check_repo(self, repo: str, chat_id_str: str) -> tuple[bool, bool]:
+    @staticmethod
+    def _valid_repo(repo):
+        return re.fullmatch(r"[a-zA-Z0-9-]+/(?!\.{1,2}$)[a-zA-Z0-9_.-]+", repo)
+
+    async def _check_repo(self, repo: str, chat_id_str: str) -> tuple[bool, str | None]:
         data, rl = await self._api_get(f"/repos/{repo}", chat_id_str)
         return data is not None, rl
 
-    async def _fetch_commits(self, repo: str, since: str, cid: str) -> list:
-        # List commits since last check (returns sha, html_url, commit.message, author — but NO stats/files)
-        data, _ = await self._api_get(f"/repos/{repo}/commits?since={since}&per_page=5", cid)
-        if not isinstance(data, list) or not data:
-            return []
-        # Enrich each commit with stats+files by fetching individually
-        enriched = []
-        for c in data:
-            sha = c.get("sha", "")
-            if not sha:
-                enriched.append(c)
-                continue
+    async def _fetch_pages(self, path, cid, since=None, timestamp=None):
+        items = []
+        page = 1
+        while True:
+            pages = {}
+            data, _ = await self._api_get(f"{path}&page={page}", cid, pagination=pages)
+            if not isinstance(data, list):
+                return None
+            for item in data:
+                if timestamp and (item.get(timestamp) or "") < since:
+                    return items
+                items.append(item)
+            if not data or pages.get("next", 0) <= page:
+                return items
+            page = pages["next"]
+
+    async def _fetch_commits(self, repo: str, since: str, cid: str):
+        data = await self._fetch_pages(f"/repos/{repo}/commits?since={since}&per_page=100", cid)
+        if data:
+            data.reverse()
+        return data
+
+    async def _format_commits(self, repo, commits, cid):
+        # GitHub lists the default branch newest first. Enrich only unseen commits.
+        info, _ = await self._api_get(f"/repos/{repo}", cid)
+        branch = info.get("default_branch") if info else None
+        for i in range(max(0, len(commits) - 5), len(commits)):
+            sha = commits[i]["sha"]
             detail, _ = await self._api_get(f"/repos/{repo}/commits/{sha}", cid)
-            enriched.append(detail if isinstance(detail, dict) else c)
-        return enriched
+            if isinstance(detail, dict):
+                commits[i] = detail
+        return self._fmt_push(repo, commits, branch=branch or "?")
 
-    async def _fetch_branch_for_commit(self, repo: str, sha: str, cid: str) -> str:
-        """Find the branch name that contains this commit SHA."""
-        data, _ = await self._api_get(f"/repos/{repo}/branches", cid)
-        if not isinstance(data, list):
-            return "main"
-        # Check each branch's latest commit — fast path for small repos
-        for b in data:
-            if (b.get("commit") or {}).get("sha", "") == sha:
-                return b.get("name", "main")
-        return (data[0].get("name", "main")) if data else "main"
-
-    async def _fetch_issues(self, repo: str, since: str, cid: str) -> list:
-        data, _ = await self._api_get(
-            f"/repos/{repo}/issues?state=all&since={since}&per_page=10&sort=updated", cid
-        )
-        return [i for i in (data or []) if isinstance(data, list) and "pull_request" not in i]
-
-    async def _fetch_prs(self, repo: str, since: str, cid: str) -> list:
-        data, _ = await self._api_get(
-            f"/repos/{repo}/pulls?state=all&per_page=10&sort=updated&direction=desc", cid
+    async def _fetch_issues(self, repo: str, since: str, cid: str):
+        data = await self._fetch_pages(
+            f"/repos/{repo}/issues?state=all&since={since}&per_page=100&sort=updated", cid
         )
         if not isinstance(data, list):
-            return []
-        since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        return [
-            pr for pr in data
-            if datetime.fromisoformat(
-                (pr.get("updated_at") or "1970-01-01T00:00:00Z").replace("Z", "+00:00")
-            ) > since_dt
-        ]
+            return None
+        return [i for i in data if "pull_request" not in i]
 
-    async def _fetch_releases(self, repo: str, since: str, cid: str) -> list:
-        data, _ = await self._api_get(f"/repos/{repo}/releases?per_page=5", cid)
-        if not isinstance(data, list):
-            return []
-        since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        return [
-            r for r in data
-            if datetime.fromisoformat(
-                (r.get("published_at") or "1970-01-01T00:00:00Z").replace("Z", "+00:00")
-            ) > since_dt
-        ]
-
-    async def _fetch_stargazers(self, repo: str, since: str, cid: str) -> list:
-        data, _ = await self._api_get(
-            f"/repos/{repo}/stargazers?per_page=20", cid,
-            extra_headers={"Accept": "application/vnd.github.star+json"},
+    async def _fetch_prs(self, repo: str, since: str, cid: str):
+        return await self._fetch_pages(
+            f"/repos/{repo}/pulls?state=all&per_page=100&sort=updated&direction=desc", cid,
+            since=since, timestamp="updated_at",
         )
+
+    async def _fetch_releases(self, repo: str, since: str, cid: str):
+        data, _ = await self._api_get(f"/repos/{repo}/releases?per_page=100", cid)
         if not isinstance(data, list):
-            return []
-        since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+            return None
+        return [r for r in data if (r.get("published_at") or "") >= since]
+
+    async def _fetch_stargazers(self, repo: str, since: str, cid: str):
+        path = f"/repos/{repo}/stargazers?per_page=100"
+        headers = {"Accept": "application/vnd.github.star+json"}
+        pages = {}
+        first, _ = await self._api_get(path, cid, headers, pagination=pages)
+        if not isinstance(first, list):
+            return None
+        # The first page is the oldest, not the most recent.
         result = []
-        for item in data:
-            starred_at = item.get("starred_at") or "1970-01-01T00:00:00Z"
-            if datetime.fromisoformat(starred_at.replace("Z", "+00:00")) > since_dt:
+        total = None
+        for page in range(pages.get("last", 1), 0, -1):
+            data = first
+            if page != 1:
+                data, _ = await self._api_get(f"{path}&page={page}", cid, headers)
+                if not isinstance(data, list):
+                    return None
+            if total is None:
+                total = (page - 1) * 100 + len(data)
+            for item in reversed(data):
+                starred_at = item.get("starred_at") or ""
+                if starred_at < since:
+                    result.reverse()
+                    return result
                 result.append({
-                    "action": "created",
-                    "sender": item.get("user", {}),
-                    "repository": {"stargazers_count": "?"},
+                    "action": "created", "sender": item.get("user"), "starred_at": starred_at,
+                    "repository": {"stargazers_count": total},
                 })
+        result.reverse()
         return result
 
-
     def _fmt_push(self, repo: str, commits: list, branch: str = "main", compare_url: str = "") -> list[str]:
+        branch = escape(branch)
         if not commits:
             return [self.strings("notify_push_empty").format(repo=repo, branch=branch)]
 
@@ -626,39 +614,37 @@ class GitHubMod(loader.Module):
         for c in commits:
             commit = c.get("commit", {})
             login = (c.get("author") or {}).get("login", "")
-            name = commit.get("author", {}).get("name", login or "unknown")
+            name = escape((commit.get("author") or {}).get("name") or login or "unknown")
             sha = c.get("sha", "")[:7]
-            msg = commit.get("message", "").split("\n")[0][:120]
+            msg = escape(commit.get("message", "").partition("\n")[0][:120])
 
             files_section = ""
             diff_section = ""
             stats = c.get("stats", {})
             files = c.get("files", [])
             if files:
-                created = [f["filename"] for f in files if f.get("status") == "added"]
-                removed_f = [f["filename"] for f in files if f.get("status") == "removed"]
-                modified = [f["filename"] for f in files if f.get("status") == "modified"]
-                if created:
-                    files_section += self.strings("notify_push_created").format(files="\n".join(created))
-                if removed_f:
-                    files_section += self.strings("notify_push_removed").format(files="\n".join(removed_f))
-                if modified:
-                    files_section += self.strings("notify_push_modified").format(files="\n".join(modified))
+                for status, label in (("added", "created"), ("removed", "removed"), ("modified", "modified"), ("renamed", "modified")):
+                    names = "\n".join(f["filename"] for f in files if f.get("status") == status)
+                    if names:
+                        if len(names) > 1000:
+                            names = names[:1000] + "…"
+                        files_section += self.strings("notify_push_" + label).format(files=escape(names))
             if stats.get("additions") or stats.get("deletions"):
                 diff_section = self.strings("notify_push_diff").format(
                     added=stats.get("additions", 0),
                     removed=stats.get("deletions", 0),
                 )
             commit_blocks.append(self.strings("notify_push_commit").format(
-                url=c.get("html_url", "#"),
-                sha=sha, name=name, login=login or name,
+                url=escape(c.get("html_url", "#")),
+                sha=sha, name=name, login=escape(login or "unknown"),
                 msg=msg, files_section=files_section, diff_section=diff_section,
             ))
 
         pusher = (commits[-1].get("author") or {}).get("login", "") if commits else ""
         # Build compare URL: oldest_sha...newest_sha (GitHub shows diff between them)
         if not compare_url and len(commits) >= 2:
-            old_sha = commits[0].get("parents", [{}])[0].get("sha", commits[0].get("sha", ""))[:12]
+            parents = commits[0].get("parents") or [commits[0]]
+            old_sha = parents[0]["sha"][:12]
             new_sha = commits[-1].get("sha", "")[:12]
             compare_url = f"https://github.com/{repo}/compare/{old_sha}...{new_sha}"
         elif not compare_url:
@@ -666,7 +652,7 @@ class GitHubMod(loader.Module):
 
         msg = self.strings("notify_push_header").format(
             repo=repo, branch=branch,
-            count=len(commits), compare=compare_url,
+            count=len(commits), compare=escape(compare_url),
         )
         msg += "".join(commit_blocks)
         msg += self.strings("notify_push_footer").format(login=pusher)
@@ -680,7 +666,7 @@ class GitHubMod(loader.Module):
                 repo=repo,
                 url=i.get("html_url", "#"),
                 num=i.get("number", "?"),
-                title=i.get("title", "")[:100],
+                title=escape(i.get("title", "")[:100]),
                 author=(i.get("user") or {}).get("login", "unknown"),
             )
             for i in reversed(issues)
@@ -703,7 +689,7 @@ class GitHubMod(loader.Module):
                 e=E[e_key], action=action, repo=repo,
                 url=pr.get("html_url", "#"),
                 num=pr.get("number", "?"),
-                title=pr.get("title", "")[:100],
+                title=escape(pr.get("title", "")[:100]),
                 body=body,
                 author=(pr.get("user") or {}).get("login", "unknown"),
             ))
@@ -715,10 +701,10 @@ class GitHubMod(loader.Module):
                 e=E["prerelease" if r.get("prerelease") else "release"],
                 action=self.strings("release_prerelease") if r.get("prerelease") else self.strings("release_published"),
                 repo=repo,
-                tag=r.get("tag_name", ""),
-                name=r.get("name") or r.get("tag_name", ""),
+                tag=escape(r.get("tag_name", "")[:300]),
+                name=escape((r.get("name") or r.get("tag_name", ""))[:300]),
                 author=(r.get("author") or {}).get("login", "unknown"),
-                url=r.get("html_url", "#"),
+                url=escape(r.get("html_url", "#")),
             )
             for r in reversed(releases)
         ]
@@ -734,130 +720,106 @@ class GitHubMod(loader.Module):
             msgs.append(self.strings(key).format(repo=repo, stars=stars, user=user))
         return msgs
 
-    @loader.loop(autostart=True, wait_before=True)
+    @loader.loop(interval=5, autostart=True, wait_before=True)
     async def poller(self):
-        dests = self._get_dests()
-        self.poller.interval = self.config["interval"]
-        if not dests:
-            return
-
-        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        for cid_str, dest in list(dests.items()):
+        for cid, dest in list(self._dests.items()):
+            now = monotonic()
             interval = dest.get("interval", self.config["interval"])
-            self.poller.interval = min(self.poller.interval, interval)
+            if cid in self._last_poll and now - self._last_poll[cid] < interval:
+                continue
+            if not dest["repos"] or self._dests.get(cid) is not dest:
+                continue
+            self._last_poll[cid] = now
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
-                await self._poll_dest(cid_str, dest, now_iso)
+                await self._poll_dest(cid, dest, now_iso)
             except Exception:
-                logger.exception("GitHubMod: error polling %s", cid_str)
-            for repo in dest.get("repos", {}):
-                dests[cid_str]["repos"][repo]["last_checked"] = now_iso
+                logger.exception("GitHubMod: error polling %s", cid)
+            self._save_dests()
 
-        self._save_dests(dests)
+    @staticmethod
+    def _identity(event, item):
+        if event == "push":
+            return item["sha"], True
+        if event in ("issues", "pull_request"):
+            return item["number"], "merged" if item.get("merged_at") else item["state"]
+        if event == "release":
+            return item.get("id", item.get("tag_name")), True
+        return (item.get("sender") or {}).get("login"), item["starred_at"]
 
     async def _poll_dest(self, cid_str: str, dest: dict, now_iso: str):
-        events = dest.get("events", list(EVENT_LABELS.keys()))
-        chat_id = int(cid_str)
-        messages: list[str] = []
-
-        for repo, repo_data in dest.get("repos", {}).items():
-            since = repo_data.get("last_checked")
-            if not since:
-                continue
-
-            if "push" in events:
-                c = await self._fetch_commits(repo, since, cid_str)
-                if c:
-                    # дедуп по SHA
-                    new_commits = []
-                    for commit in c:
-                        key = f"{repo}:push:{commit.get('sha', '')}"
-                        if key not in self._seen:
-                            self._seen.add(key)
-                            new_commits.append(commit)
-                    if new_commits:
-                        newest_sha = new_commits[-1].get("sha", "")
-                        branch = await self._fetch_branch_for_commit(repo, newest_sha, cid_str)
-                        messages += self._fmt_push(repo, new_commits, branch=branch)
-
-            if "issues" in events:
-                i = await self._fetch_issues(repo, since, cid_str)
-                if i:
-                    new_issues = []
-                    for issue in i:
-                        # ключ: repo:issue:number:state (state меняется — open/closed)
-                        key = f"{repo}:issue:{issue.get('number')}:{issue.get('state')}"
-                        if key not in self._seen:
-                            self._seen.add(key)
-                            new_issues.append(issue)
-                    if new_issues:
-                        messages += self._fmt_issues(repo, new_issues)
-
-            if "pull_request" in events:
-                p = await self._fetch_prs(repo, since, cid_str)
-                if p:
-                    new_prs = []
-                    for pr in p:
-                        merged = pr.get("merged_at") is not None
-                        state  = pr.get("state", "open")
-                        # ключ включает финальное состояние PR
-                        phase = "merged" if merged else state
-                        key = f"{repo}:pr:{pr.get('number')}:{phase}"
-                        if key not in self._seen:
-                            self._seen.add(key)
-                            new_prs.append(pr)
-                    if new_prs:
-                        messages += self._fmt_prs(repo, new_prs)
-
-            if "release" in events:
-                r = await self._fetch_releases(repo, since, cid_str)
-                if r:
-                    new_releases = []
-                    for rel in r:
-                        key = f"{repo}:release:{rel.get('id', rel.get('tag_name'))}"
-                        if key not in self._seen:
-                            self._seen.add(key)
-                            new_releases.append(rel)
-                    if new_releases:
-                        messages += self._fmt_releases(repo, new_releases)
-
-            if "star" in events:
-                s = await self._fetch_stargazers(repo, since, cid_str)
-                if s:
-                    new_stars = []
-                    for star in s:
-                        user = (star.get("sender") or {}).get("login", "")
-                        key  = f"{repo}:star:{user}"
-                        if key not in self._seen:
-                            self._seen.add(key)
-                            new_stars.append(star)
-                    if new_stars:
-                        messages += self._fmt_star(repo, new_stars)
-
-        # Ограничиваем размер _seen чтобы не распухал в памяти
-        if len(self._seen) > 2000:
-            self._seen = set(list(self._seen)[-1000:])
-
-        for text in messages:
-            try:
-                await self.inline.bot.send_message(
-                    chat_id,
-                    text,
-                    parse_mode="HTML",
-                    disable_web_page_preview=True,
-                )
-            except Exception:
-                logger.exception("GitHubMod: failed to send to %s", chat_id)
-
+        handlers = {
+            "push": (self._fetch_commits, self._format_commits),
+            "issues": (self._fetch_issues, self._fmt_issues),
+            "pull_request": (self._fetch_prs, self._fmt_prs),
+            "release": (self._fetch_releases, self._fmt_releases),
+            "star": (self._fetch_stargazers, self._fmt_star),
+        }
+        for repo, state in list(dest["repos"].items()):
+            checked = state.setdefault("checked", {})
+            for event, (fetch, render) in handlers.items():
+                if self._dests.get(cid_str) is not dest or dest["repos"].get(repo) is not state:
+                    break
+                if event not in dest.get("events", EVENT_LABELS):
+                    checked[event] = now_iso
+                    continue
+                since = checked.get(event) or state.get("last_checked") or now_iso
+                items = await fetch(repo, since, cid_str)
+                if items is None:
+                    continue  # Keep the old cursor on HTTP failures and rate limits.
+                pending = []
+                updates = {}
+                for item in items:
+                    identity, phase = self._identity(event, item)
+                    key = (cid_str, repo, event, identity)
+                    if self._seen.get(key) == phase:
+                        continue
+                    if event in ("issues", "pull_request") and key not in self._seen:
+                        # Comments and title edits also change updated_at.
+                        changed = item.get("closed_at") or item.get("created_at")
+                        if changed and changed < since:
+                            self._seen[key] = phase
+                            continue
+                    pending.append(item)
+                    if event == "push":
+                        updates[key] = phase
+                if pending:
+                    if event == "push":
+                        messages = await render(repo, pending, cid_str)
+                    else:
+                        messages = render(repo, pending)
+                        # Issue, PR and release formatters emit oldest first.
+                        if event != "star":
+                            pending.reverse()
+                    for index, text in enumerate(messages):
+                        if self._dests.get(cid_str) is not dest or dest["repos"].get(repo) is not state:
+                            return
+                        if event not in dest.get("events", EVENT_LABELS):
+                            break
+                        parts = utils.smart_split(*html.parse(text)) if len(text) > 2048 else (text,)
+                        for part in parts:
+                            await self.inline.bot.send_message(
+                                int(cid_str), part, parse_mode="HTML", disable_web_page_preview=True
+                            )
+                        if event == "push":
+                            self._seen.update(updates)
+                        else:
+                            identity, phase = self._identity(event, pending[index])
+                            self._seen[cid_str, repo, event, identity] = phase
+                checked[event] = now_iso
+            if len(checked) == len(handlers):
+                state["last_checked"] = min(checked.values())
+            if len(self._seen) > 2000:
+                self._seen = dict(list(self._seen.items())[-1000:])
 
     def _panel_text(self, dest: dict) -> str:
         repos = dest.get("repos", {})
         events = dest.get("events", list(EVENT_LABELS.keys()))
-        token = dest.get("token")
+        token = dest.get("token") or self.config["github_token"]
         return self.strings("panel_title").format(
             icon="📢" if dest.get("type") == "channel" else "👥",
-            title=dest.get("title", "?"),
-            repos=", ".join(f"<code>{r}</code>" for r in repos)
+            title=escape(dest.get("title", "?")),
+            repos=", ".join(f"<code>{escape(r)}</code>" for r in repos)
             or self.strings("panel_repos_empty"),
             events=" · ".join(self.strings(e + "_label") for e in events),
             interval=dest.get("interval", self.config["interval"]),
@@ -910,7 +872,7 @@ class GitHubMod(loader.Module):
         return markup
 
     async def _render_main_menu(self, call_or_msg):
-        dests = self._get_dests()
+        dests = self._dests
         text = self.strings("setup_welcome")
         markup = []
         for cid_str, dest in dests.items():
@@ -926,11 +888,10 @@ class GitHubMod(loader.Module):
             {"text": self.strings("btn_channel"), "callback": self._cb_add_dest, "args": ("channel",)},
             {"text": self.strings("btn_group"), "callback": self._cb_add_dest, "args": ("group",)},
         ])
-        if dests:
-            markup.append([{"text": self.strings("btn_close"), "action": "close"}])
+        markup.append([{"text": self.strings("btn_close"), "action": "close"}])
 
         if isinstance(call_or_msg, Message):
-            await self.inline.form(message=call_or_msg, text=text, reply_markup=markup)
+            await self.inline.form(message=call_or_msg, text=text, reply_markup=markup, force_me=True)
         else:
             await call_or_msg.edit(text, reply_markup=markup)
 
@@ -939,43 +900,49 @@ class GitHubMod(loader.Module):
         await self._render_main_menu(call)
 
     async def _cb_open_panel(self, call, cid_str: str):
-        dest = self._get_dests().get(cid_str, {})
+        dest = self._dests.get(cid_str)
+        if dest is None:
+            return await self._render_main_menu(call)
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 
     async def _cb_toggle_event(self, call, cid_str: str, event: str):
-        dests = self._get_dests()
-        events = dests[cid_str].get("events", list(EVENT_LABELS.keys()))
+        dests = self._dests
+        if cid_str not in dests:
+            return await self._render_main_menu(call)
+        events = dests[cid_str]["events"]
         if event in events:
             events.remove(event)
         else:
             events.append(event)
-        dests[cid_str]["events"] = events
-        self._save_dests(dests)
+        self._save_dests()
         dest = dests[cid_str]
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 
     async def _cb_remove_repo(self, call, cid_str: str, repo: str):
-        dests = self._get_dests()
-        dests[cid_str].get("repos", {}).pop(repo, None)
-        self._save_dests(dests)
+        dests = self._dests
+        if cid_str not in dests:
+            return await self._render_main_menu(call)
+        dests[cid_str]["repos"].pop(repo, None)
+        self._save_dests()
         dest = dests[cid_str]
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 
     async def _cb_clear_token(self, call, cid_str: str):
-        dests = self._get_dests()
+        dests = self._dests
+        if cid_str not in dests:
+            return await self._render_main_menu(call)
         dests[cid_str].pop("token", None)
-        self._save_dests(dests)
-        self._reset_session(cid_str)
+        self._save_dests()
         dest = dests[cid_str]
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 
     async def _cb_remove_dest(self, call, cid_str: str):
-        dests = self._get_dests()
+        dests = self._dests
         title = dests.get(cid_str, {}).get("title", cid_str)
         dests.pop(cid_str, None)
-        self._save_dests(dests)
-        self._reset_session(cid_str)
-        await call.edit(self.strings("dest_removed").format(title=title))
+        self._save_dests()
+        self._last_poll.pop(cid_str, None)
+        await call.edit(self.strings("dest_removed").format(title=escape(title)))
 
     async def _cb_add_dest(self, call, dest_type: str):
         icon = "📢" if dest_type == "channel" else "👥"
@@ -995,27 +962,26 @@ class GitHubMod(loader.Module):
 
     async def _cb_got_dest(self, call, peer_str: str, dest_type: str):
         entity = await self._resolve_peer(peer_str)
-        if not entity:
+        if not isinstance(entity, (Chat, Channel)) or bool(getattr(entity, "broadcast", False)) != (dest_type == "channel"):
             await call.edit(
                 self.strings("dest_not_found"),
                 reply_markup=[[{"text": self.strings("btn_back"), "callback": self._cb_main_menu}]],
             )
             return
 
-        ok, err = await self._invite_bot(entity)
-        if not ok:
+        if not await self._invite_bot(entity):
             await call.edit(
                 self.strings("bot_invite_fail").format(bot=self.inline.bot_username),
                 reply_markup=[[{"text": self.strings("btn_back"), "callback": self._cb_main_menu}]],
             )
             return
 
-        bot_api_id = self._to_bot_api_id(entity)
+        bot_api_id = utils.get_entity_id(entity)
         cid_str = str(bot_api_id)
         title = getattr(entity, "title", cid_str)
         label = self.strings("dest_label_channel") if dest_type == "channel" else self.strings("dest_label_group")
 
-        dests = self._get_dests()
+        dests = self._dests
         if cid_str not in dests:
             dests[cid_str] = {
                 "id": bot_api_id,
@@ -1024,10 +990,10 @@ class GitHubMod(loader.Module):
                 "repos": {},
                 "events": list(EVENT_LABELS.keys()),
             }
-            self._save_dests(dests)
+            self._save_dests()
 
         await call.edit(
-            self.strings("dest_configured").format(label=label, title=title),
+            self.strings("dest_configured").format(label=label, title=escape(title)),
             reply_markup=[
                 [{
                     "text": self.strings("btn_add_repo_confirm"),
@@ -1041,17 +1007,19 @@ class GitHubMod(loader.Module):
 
     async def _cb_add_repo(self, call, repo: str, cid_str: str):
         repo = repo.strip().strip("/")
-        dests = self._get_dests()
-        dest = dests.get(cid_str, {})
-        title = dest.get("title", cid_str)
+        dests = self._dests
+        dest = dests.get(cid_str)
+        if dest is None:
+            return await self._render_main_menu(call)
+        title = escape(dest.get("title", cid_str))
 
-        if "/" not in repo or len(repo.split("/")) != 2:
+        if not self._valid_repo(repo):
             await call.edit(
                 self.strings("repo_invalid_format"),
                 reply_markup=[[{"text": self.strings("btn_back"), "callback": self._cb_open_panel, "args": (cid_str,)}]],
             )
             return
-        if repo in dest.get("repos", {}):
+        if any(repo.lower() == name.lower() for name in dest.get("repos", {})):
             await call.edit(
                 self.strings("repo_already").format(repo=repo, title=title),
                 reply_markup=[[{"text": self.strings("btn_back"), "callback": self._cb_open_panel, "args": (cid_str,)}]],
@@ -1061,7 +1029,9 @@ class GitHubMod(loader.Module):
         await call.edit(self.strings("checking_repo"))
         exists, rl = await self._check_repo(repo, cid_str)
         if rl:
-            await call.edit(self.strings("rate_limit").format(reset="—"))
+            await call.edit(self.strings("rate_limit").format(reset=rl), reply_markup=[[
+                {"text": self.strings("btn_back"), "callback": self._cb_open_panel, "args": (cid_str,)}
+            ]])
             return
         if not exists:
             await call.edit(
@@ -1071,30 +1041,38 @@ class GitHubMod(loader.Module):
             return
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        dests[cid_str].setdefault("repos", {})[repo] = {"last_checked": now_iso}
-        self._save_dests(dests)
+        if dests.get(cid_str) is not dest:
+            return await self._render_main_menu(call)
+        dest["repos"].setdefault(repo, {"last_checked": now_iso})
+        self._save_dests()
         dest = dests[cid_str]
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 
     async def _cb_set_interval(self, call, val: str, cid_str: str):
         try:
             secs = int(val.strip())
-            assert 60 <= secs <= 3600
-        except (ValueError, AssertionError):
-            await call.answer(self.strings("interval_invalid"), show_alert=True)
+        except ValueError:
+            secs = 0
+        if not 60 <= secs <= 3600:
+            await call.edit(self.strings("interval_invalid"), reply_markup=[[
+                {"text": self.strings("btn_back"), "callback": self._cb_open_panel, "args": (cid_str,)}
+            ]])
             return
-        dests = self._get_dests()
+        dests = self._dests
+        if cid_str not in dests:
+            return await self._render_main_menu(call)
         dests[cid_str]["interval"] = secs
-        self._save_dests(dests)
+        self._save_dests()
         dest = dests[cid_str]
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 
     async def _cb_set_token(self, call, token: str, cid_str: str):
         token = token.strip()
-        dests = self._get_dests()
+        dests = self._dests
+        if cid_str not in dests:
+            return await self._render_main_menu(call)
         dests[cid_str]["token"] = token or None
-        self._save_dests(dests)
-        self._reset_session(cid_str)
+        self._save_dests()
         dest = dests[cid_str]
         await call.edit(self._panel_text(dest), reply_markup=self._panel_markup(cid_str, dest))
 

@@ -14,12 +14,15 @@
 # meta fhsdesc: tool, tools, github, info, inline
 
 from .. import loader, utils
-from ..inline import InlineCall
-import logging
+from ..inline.types import InlineCall
 import asyncio
-import urllib.request
-import json
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
+from html import escape
+from urllib.parse import quote
+
+import aiohttp
+from herokutl.extensions import html
 
 @loader.tds
 class GitHubInfoMod(loader.Module):
@@ -76,7 +79,7 @@ class GitHubInfoMod(loader.Module):
         "commit_line": "• <a href=\"{url}\"><code>{sha}</code></a>: {message}\n",
 
         "create_branch": "✨ Created branch <code>{ref}</code> in <a href=\"https://github.com/{repo}\">{repo}</a>\n",
-        "create_tag": "✨ Created tag <code>{ref}</code> in <a href=\"https://github.com/{repo}/releases/tag/{ref}\">{repo}</a>\n",
+        "create_tag": "✨ Created tag <code>{ref}</code> in <a href=\"https://github.com/{repo}/releases/tag/{tag}\">{repo}</a>\n",
         "create_repo": "✨ Created repository <a href=\"https://github.com/{repo}\">{repo}</a>\n",
 
         "pr_opened": "🔄 Opened PR <a href=\"{url}\">#{} {title}</a>\n",
@@ -153,7 +156,7 @@ class GitHubInfoMod(loader.Module):
         "commit_line": "• <a href=\"{url}\"><code>{sha}</code></a>: {message}\n",
 
         "create_branch": "✨ Создал ветку <code>{ref}</code> в <a href=\"https://github.com/{repo}\">{repo}</a>\n",
-        "create_tag": "✨ Создал тег <code>{ref}</code> в <a href=\"https://github.com/{repo}/releases/tag/{ref}\">{repo}</a>\n",
+        "create_tag": "✨ Создал тег <code>{ref}</code> в <a href=\"https://github.com/{repo}/releases/tag/{tag}\">{repo}</a>\n",
         "create_repo": "✨ Создал репозиторий <a href=\"https://github.com/{repo}\">{repo}</a>\n",
 
         "pr_opened": "🔄 Открыл PR <a href=\"{url}\">#{} {title}</a>\n",
@@ -178,136 +181,98 @@ class GitHubInfoMod(loader.Module):
         "contrib_footer": "\n⬛ = 0, 🟩 = 1+ контрибуций",
     }
 
-    def __init__(self):
-        self.logger = logging.getLogger(__name__)
-
     async def github_fetch(self, url, github_api=True):
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
-            "Accept": "application/vnd.github+json" if github_api else "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        req = urllib.request.Request(url, headers=headers)
+        headers = {"User-Agent": "GitHubInfo/1.0"}
+        if github_api:
+            headers.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except Exception as e:
-            self.logger.error(f"[GitHub] {e}")
-            return {"message": str(e)}
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with session.get(url, timeout=15) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json()
+            if isinstance(data, (dict, list)):
+                return data
+            return {"message": "Invalid API response"}
+        except aiohttp.ClientResponseError as exc:
+            return {"message": f"HTTP {exc.status}", "status": exc.status}
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            return {"message": type(exc).__name__}
 
-    @loader.command(ru_doc="{username без @} — Информация о GitHub пользователе")
-    async def github(self, message):
+    def _error(self, data):
+        msg = data.get("message") if isinstance(data, dict) else None
+        return self.strings("api_error").format(msg=escape(msg or "Invalid API response"))
+
+    @loader.command(alias="github", ru_doc="{username без @} — Информация о GitHub пользователе")
+    async def githubinfo(self, message):
         """{username without @} — GitHub user information"""
-        username = utils.get_args_raw(message)
+        username = (utils.get_args_raw(message) or "").strip().removeprefix("@")
         if not username:
-            await utils.answer(message, self.strings("no_username"))
-            return
+            return await utils.answer(message, self.strings("no_username"))
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,39}", username):
+            return await utils.answer(message, self.strings("user_not_found").format(escape(username[:80])))
+        await self._profile(message, username, initial=True)
 
-        user_data = await self.github_fetch(f"https://api.github.com/users/{username}")
-        if "message" in user_data:
-            await utils.answer(message, self.strings("user_not_found").format(username))
-            return
-
-        hireable = self.strings("hireable_yes") if user_data.get("hireable") else self.strings("hireable_no")
-
-        profile_text = (
-            self.strings("profile_header").format(url=user_data["html_url"], username=username)
-            + self.strings("profile_text").format(
-                name=user_data.get("name") or self.strings("not_specified"),
-                login=username,
-                bio=user_data.get("bio") or self.strings("no_desc"),
-                company=user_data.get("company") or self.strings("not_specified"),
-                location=user_data.get("location") or self.strings("not_specified"),
-                email=user_data.get("email") or self.strings("not_specified"),
-                blog=user_data.get("blog") or self.strings("not_specified"),
-                twitter=user_data.get("twitter_username") or self.strings("not_specified"),
-                hireable=hireable,
-                type=user_data.get("type", "User"),
-                repos=user_data.get("public_repos", 0),
-                gists=user_data.get("public_gists", 0),
-                followers=user_data.get("followers", 0),
-                following=user_data.get("following", 0),
-                created=user_data.get("created_at", "")[:10],
-                updated=user_data.get("updated_at", "")[:10],
-            )
-            + "\n" + self.strings("menu_text")
-        )
-
-        await self.inline.form(
-            message=message,
-            text=profile_text,
-            reply_markup=[
-                [{"text": self.strings("btn_activity"), "callback": self._activity, "args": (username,)}],
-                [{"text": self.strings("btn_contrib"), "callback": self._contrib, "args": (username,)}, {"text": self.strings("btn_repos"), "callback": self._repos, "args": (username,)}],
-                [{"text": self.strings("btn_orgs"), "callback": self._orgs, "args": (username,)}],
-            ],
-            ttl=10 * 60,
-        )
-
-    async def _profile(self, call: InlineCall, username: str):
-        # Этот метод теперь используется только для возврата к профилю
+    async def _profile(self, call, username: str, initial=False):
         data = await self.github_fetch(f"https://api.github.com/users/{username}")
-        if "message" in data:
-            await call.edit(self.strings("api_error").format(msg=data["message"]))
-            return
+        if not isinstance(data, dict) or not data.get("html_url"):
+            error = self._error(data)
+            if isinstance(data, dict) and data.get("status") == 404:
+                error = self.strings("user_not_found").format(username)
+            if initial:
+                return await utils.answer(call, error)
+            return await call.edit(error)
 
-        hireable = self.strings("hireable_yes") if data.get("hireable") else self.strings("hireable_no")
+        def field(key, default="not_specified"):
+            return escape(data.get(key) or self.strings(default))
 
         profile_text = (
-            self.strings("profile_header").format(url=data["html_url"], username=username)
+            self.strings("profile_header").format(url=field("html_url"), username=username)
             + self.strings("profile_text").format(
-                name=data.get("name") or self.strings("not_specified"),
-                login=username,
-                bio=data.get("bio") or self.strings("no_desc"),
-                company=data.get("company") or self.strings("not_specified"),
-                location=data.get("location") or self.strings("not_specified"),
-                email=data.get("email") or self.strings("not_specified"),
-                blog=data.get("blog") or self.strings("not_specified"),
-                twitter=data.get("twitter_username") or self.strings("not_specified"),
-                hireable=hireable,
-                type=data.get("type", "User"),
-                repos=data.get("public_repos", 0),
-                gists=data.get("public_gists", 0),
-                followers=data.get("followers", 0),
-                following=data.get("following", 0),
-                created=data.get("created_at", "")[:10],
-                updated=data.get("updated_at", "")[:10],
-            )
-            + "\n" + self.strings("menu_text")
+                name=field("name"), login=username, bio=field("bio", "no_desc"),
+                company=field("company"), location=field("location"), email=field("email"),
+                blog=field("blog"), twitter=field("twitter_username"),
+                hireable=self.strings("hireable_yes" if data.get("hireable") else "hireable_no"),
+                type=field("type"), repos=data.get("public_repos", 0), gists=data.get("public_gists", 0),
+                followers=data.get("followers", 0), following=data.get("following", 0),
+                created=(data.get("created_at") or "")[:10], updated=(data.get("updated_at") or "")[:10],
+            ) + "\n" + self.strings("menu_text")
         )
+        buttons = [
+            [{"text": self.strings("btn_activity"), "callback": self._activity, "args": (username,)}],
+            [{"text": self.strings("btn_contrib"), "callback": self._contrib, "args": (username,)},
+             {"text": self.strings("btn_repos"), "callback": self._repos, "args": (username,)}],
+            [{"text": self.strings("btn_orgs"), "callback": self._orgs, "args": (username,)}],
+        ]
+        if initial:
+            return await self.inline.form(message=call, text=profile_text, reply_markup=buttons, ttl=600)
+        await call.edit(text=profile_text, reply_markup=buttons)
 
-        await call.edit(
-            text=profile_text,
-            reply_markup=[
-                [{"text": self.strings("btn_activity"), "callback": self._activity, "args": (username,)}],
-                [{"text": self.strings("btn_contrib"), "callback": self._contrib, "args": (username,)}, {"text": self.strings("btn_repos"), "callback": self._repos, "args": (username,)}],
-                [{"text": self.strings("btn_orgs"), "callback": self._orgs, "args": (username,)}],
-            ]
-        )
+    async def _section(self, call, username, text):
+        if len(text.encode("utf-16le")) > 8192:
+            text = next(utils.smart_split(*html.parse(text), length=4096))
+        back = {"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}
+        await call.edit(text=text, reply_markup=[[back]])
 
     async def _activity(self, call: InlineCall, username: str):
-        events = await self.github_fetch(f"https://api.github.com/users/{username}/events?per_page=40")
-        if "message" in events:
-            await call.edit(self.strings("api_error").format(msg=events["message"]), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
+        events = await self.github_fetch(f"https://api.github.com/users/{username}/events?per_page=25")
+        if not isinstance(events, list):
+            return await self._section(call, username, self._error(events))
         if not events:
-            await call.edit(self.strings("no_activity").format(username=username), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
+            return await self._section(call, username, self.strings("no_activity").format(username))
 
         lines = [self.strings("activity_header").format(username=username)]
         seen_repos = set()
 
         for event in events[:25]:
             etype = event["type"]
-            repo = event["repo"]["name"]
+            repo = escape(event["repo"]["name"])
             if repo in seen_repos and len(lines) > 20:
                 continue
 
             payload = event.get("payload", {})
 
             if etype == "PushEvent":
-                branch = payload.get("ref", "refs/heads/main").replace("refs/heads/", "")
+                branch = escape((payload.get("ref") or "?").removeprefix("refs/heads/"))
                 commits = payload.get("commits", [])
 
                 if commits:
@@ -318,7 +283,7 @@ class GitHubInfoMod(loader.Module):
                         if len(commit["message"].split("\n")[0]) > 100:
                             message += "..."
                         url = f"https://github.com/{repo}/commit/{commit['sha']}"
-                        lines.append(self.strings("commit_line").format(url=url, sha=sha, message=message))
+                        lines.append(self.strings("commit_line").format(url=url, sha=sha, message=escape(message)))
                     if len(commits) > 5:
                         lines.append(self.strings("more_commits").format(len(commits)-5))
                 else:
@@ -330,140 +295,98 @@ class GitHubInfoMod(loader.Module):
                 ref_type = payload.get("ref_type")
                 ref = payload.get("ref") or ""
                 if ref_type == "branch":
-                    lines.append(self.strings("create_branch").format(ref=ref, repo=repo))
+                    lines.append(self.strings("create_branch").format(ref=escape(ref), repo=repo))
                 elif ref_type == "tag":
-                    lines.append(self.strings("create_tag").format(ref=ref, repo=repo))
+                    lines.append(self.strings("create_tag").format(ref=escape(ref), tag=quote(ref), repo=repo))
                 elif ref_type == "repository":
                     lines.append(self.strings("create_repo").format(repo=repo))
 
-            elif etype == "PullRequestEvent":
-                pr = payload.get("pull_request", {})
-                number = pr.get("number", "?")
-                title = pr.get("title") or self.strings("no_title")
-                url = pr.get("html_url") or f"https://github.com/{repo}"
+            elif etype in ("PullRequestEvent", "IssuesEvent"):
+                is_pr = etype == "PullRequestEvent"
+                item = payload.get("pull_request" if is_pr else "issue") or {}
+                number = item.get("number") or payload.get("number", "?")
+                title = escape(item.get("title") or self.strings("no_title"))
+                path = "pull" if is_pr else "issues"
+                url = escape(item.get("html_url") or f"https://github.com/{repo}/{path}/{number}")
                 action = payload.get("action")
-                if action == "closed" and pr.get("merged"):
-                    lines.append(self.strings("pr_merged").format(url=url, number=number, title=title))
-                elif action == "opened":
-                    lines.append(self.strings("pr_opened").format(url=url, number=number, title=title))
-                elif action == "closed":
-                    lines.append(self.strings("pr_closed").format(url=url, number=number, title=title))
-
-            elif etype == "IssuesEvent":
-                issue = payload.get("issue", {})
-                number = issue.get("number", "?")
-                title = issue.get("title") or self.strings("no_title")
-                url = issue.get("html_url") or f"https://github.com/{repo}"
-                action = payload.get("action")
-                if action == "opened":
-                    lines.append(self.strings("issue_opened").format(url=url, number=number, title=title))
-                elif action == "closed":
-                    lines.append(self.strings("issue_closed").format(url=url, number=number, title=title))
+                if action in ("opened", "closed"):
+                    if is_pr and action == "closed" and item.get("merged"):
+                        action = "merged"
+                    key = ("pr_" if is_pr else "issue_") + action
+                    lines.append(self.strings(key).format(number, url=url, title=title))
+                else:
+                    lines.append(self.strings("other").format(event=etype.removesuffix("Event"), repo=repo))
 
             elif etype == "WatchEvent":
                 lines.append(self.strings("star").format(repo=repo))
 
             elif etype == "ForkEvent":
                 fork = payload.get("forkee", {}).get("full_name", "unknown")
-                lines.append(self.strings("fork").format(fork=fork))
+                lines.append(self.strings("fork").format(fork=escape(fork)))
 
             else:
                 event_name = etype.replace("Event", "")
-                lines.append(self.strings("other").format(event=event_name, repo=repo))
+                lines.append(self.strings("other").format(event=escape(event_name), repo=repo))
 
-        await call.edit(
-            text="".join(lines),
-            reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]]
-        )
+        await self._section(call, username, "".join(lines))
 
     async def _repos(self, call: InlineCall, username: str):
-        repos = await self.github_fetch(f"https://api.github.com/users/{username}/repos?sort=stars&per_page=10")
-        if "message" in repos:
-            await call.edit(self.strings("api_error").format(msg=repos["message"]), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
-        if not repos:
-            await call.edit(self.strings("no_repos"), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
+        data = await self.github_fetch(
+            f"https://api.github.com/search/repositories?q=user:{username}+fork:true&sort=stars&order=desc&per_page=10"
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return await self._section(call, username, self._error(data))
+        if not data["items"]:
+            return await self._section(call, username, self.strings("no_repos"))
 
         lines = [self.strings("repos_header").format(username=username)]
-        for repo in repos[:10]:
+        for repo in data["items"]:
             lines.append(self.strings("repo_line").format(
                 stars=repo.get("stargazers_count", 0),
-                url=repo["html_url"],
-                name=repo["name"],
-                desc=repo.get("description") or self.strings("no_desc"),
-                lang=repo.get("language") or self.strings("not_specified"),
+                url=escape(repo["html_url"]), name=escape(repo["name"]),
+                desc=escape(repo.get("description") or self.strings("no_desc")),
+                lang=escape(repo.get("language") or self.strings("not_specified")),
                 forks=repo.get("forks_count", 0),
             ))
-
-        await call.edit(
-            text="".join(lines),
-            reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]]
-        )
+        await self._section(call, username, "".join(lines))
 
     async def _orgs(self, call: InlineCall, username: str):
         orgs = await self.github_fetch(f"https://api.github.com/users/{username}/orgs")
-        if "message" in orgs:
-            await call.edit(self.strings("api_error").format(msg=orgs["message"]), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
+        if not isinstance(orgs, list):
+            return await self._section(call, username, self._error(orgs))
         if not orgs:
-            await call.edit(self.strings("no_orgs"), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
+            return await self._section(call, username, self.strings("no_orgs"))
 
         lines = [self.strings("orgs_header").format(username=username)]
         for org in orgs:
+            login = escape(org["login"])
             lines.append(self.strings("org_line").format(
-                url=f"https://github.com/{org['login']}",
-                login=org["login"],
-                desc=org.get("description") or self.strings("no_desc"),
+                url=f"https://github.com/{login}", login=login,
+                desc=escape(org.get("description") or self.strings("no_desc")),
             ))
-
-        await call.edit(
-            text="".join(lines),
-            reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]]
-        )
+        await self._section(call, username, "".join(lines))
 
     async def _contrib(self, call: InlineCall, username: str):
-        data = await self.github_fetch(f"https://github-contributions-api.deno.dev/{username}.json", github_api=False)
-        if not data or not data.get("contributions"):
-            await call.edit(self.strings("no_contrib"), reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]])
-            return
+        data = await self.github_fetch(f"https://github-contributions-api.jogruber.de/v4/{username}?y=last", github_api=False)
+        if not isinstance(data, dict) or "message" in data:
+            return await self._section(call, username, self._error(data))
+        if not data.get("contributions"):
+            return await self._section(call, username, self.strings("no_contrib"))
 
-        raw_days = []
-        for week in data.get("contributions", []):
-            if isinstance(week, list):
-                raw_days.extend([day for day in week if isinstance(day, dict)])
-
-        today = datetime.utcnow().date()
-        weeks_count = 53
-        days_back = weeks_count * 7 + 7
-        start = today - timedelta(days=days_back)
-
-        matrix = [["⬛" for _ in range(weeks_count)] for _ in range(7)]
-
-        for entry in raw_days:
-            date_str = entry.get("date")
-            if not date_str:
-                continue
+        today = datetime.now(timezone.utc).date()
+        start = today - timedelta(weeks=52, days=(today.weekday() + 1) % 7)
+        matrix = [["⬛"] * 53 for _ in range(7)]
+        for entry in data["contributions"]:
             try:
-                date = datetime.strptime(date_str, "%Y-%m-%d").date()
-                if date < start or date > today:
-                    continue
-                count = entry.get("contributionCount") or entry.get("count", 0) or 0
-                if count > 0:
-                    day_idx = (date.weekday() + 1) % 7
-                    week_idx = (date - start).days // 7
-                    if week_idx < weeks_count:
-                        matrix[day_idx][week_idx] = "🟩"
-            except Exception:
+                date = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+                count = int(entry["count"])
+            except (KeyError, ValueError, TypeError):
                 continue
+            if start <= date <= today and count > 0:
+                week, day = divmod((date - start).days, 7)
+                matrix[day][week] = "🟩"
 
-        days_labels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        graph = "\n".join(f"{days_labels[i]} {''.join(matrix[i])}" for i in range(7))
-
-        await call.edit(
-            text=self.strings("contrib_header").format(username=username)
-            + f"<pre>{graph}</pre>"
-            + self.strings("contrib_footer"),
-            reply_markup=[[{"text": self.strings("btn_back"), "callback": self._profile, "args": (username,)}]]
-        )
+        labels = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+        graph = "\n".join(f"{label} {''.join(row)}" for label, row in zip(labels, matrix))
+        await self._section(call, username, self.strings("contrib_header").format(username=username)
+                            + f"<pre>{graph}</pre>" + self.strings("contrib_footer"))
