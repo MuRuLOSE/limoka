@@ -13,15 +13,16 @@
 # meta developer: @pymodule
 # meta fhsdesc: tool, tools, ai, assistant
 
-from .. import loader, utils
-import aiohttp
-import json
 import asyncio
-import logging
 import re
-from hikkatl.types import Message
-from ..inline.types import BotMessage
-from typing import Union, List, Optional
+
+import aiohttp
+from herokutl.errors import RPCError
+from herokutl.extensions import html
+from herokutl.tl.types import Message
+
+from .. import loader, utils
+from ..inline.types import InlineCall
 
 API_URL = "https://api.intelligence.io.solutions/api/v1/chat/completions"
 TG_MSG_LIMIT = 4096
@@ -35,6 +36,9 @@ class AIModule(loader.Module):
         "no_question": "❌ <b>Error:</b> Please provide a question.",
         "no_api_key": "❌ <b>Error:</b> API key is not set. Configure it using <code>{prefix}config AI</code>.",
         "empty_file": "❌ <b>Error:</b> The file is empty.",
+        "file_error": "❌ <b>Error:</b> Unable to read file as UTF-8.",
+        "file_too_large": "❌ File too large. Maximum: {max_length} characters.",
+        "timeout": "Request timed out after 30 seconds.",
         "empty_response": "❌ <b>Error:</b> Empty response from API.",
         "request_error": "❌ <b>Request error:</b> <code>{error}</code>",
         "no_txt_file": "❌ <b>Error:</b> Reply to a <code>.txt</code>, <code>.md</code>, or <code>.json</code> file.",
@@ -46,7 +50,7 @@ class AIModule(loader.Module):
         "cfg_api_key": "IO Intelligence API key (https://ai.io.net/ai/api-keys).",
         "cfg_model": "Model (e.g., deepseek-ai/DeepSeek-R1).",
         "cfg_save_history": "Save query history to the database.",
-        "cfg_history_limit": "Maximum number of messages in history (0 = no limit).",
+        "cfg_history_limit": "Maximum number of question/answer pairs in history (0 = no limit).",
         "cfg_system_prompt": "System prompt to set the model's context.",
         "invalid_api_key": "❌ <b>Error:</b> Invalid or expired API key.",
         "rate_limit_exceeded": "❌ <b>Error:</b> Rate limit exceeded. Check limits: https://docs.io.net/reference/get-started-with-io-intelligence-api.",
@@ -63,6 +67,9 @@ class AIModule(loader.Module):
         "no_question": "❌ Ошибка: Укажите вопрос.",
         "no_api_key": "❌ Ошибка: API-ключ не установлен. Настройте через <code>{prefix}config AI</code>.",
         "empty_file": "❌ Ошибка: Файл пустой.",
+        "file_error": "❌ Ошибка: Не удалось прочитать файл в UTF-8.",
+        "file_too_large": "❌ Файл слишком большой. Максимум: {max_length} символов.",
+        "timeout": "Время ожидания ответа истекло (30 секунд).",
         "empty_response": "❌ Ошибка: Пустой ответ от API.",
         "request_error": "❌ Ошибка запроса: <code>{error}</code>",
         "no_txt_file": "❌ Ошибка: Ответьте на файл <code>.txt</code>, <code>.md</code> или <code>.json</code>.",
@@ -74,7 +81,7 @@ class AIModule(loader.Module):
         "cfg_api_key": "API-ключ IO Intelligence (https://ai.io.net/ai/api-keys).",
         "cfg_model": "Модель (например, deepseek-ai/DeepSeek-R1).",
         "cfg_save_history": "Сохранять историю запросов в базе данных.",
-        "cfg_history_limit": "Максимальное количество сообщений в истории (0 = без лимита).",
+        "cfg_history_limit": "Максимальное количество пар вопрос/ответ в истории (0 = без лимита).",
         "cfg_system_prompt": "Системный промпт для настройки контекста модели.",
         "invalid_api_key": "❌ Ошибка: Неверный или истёкший API-ключ.",
         "rate_limit_exceeded": "❌ Ошибка: Превышен лимит запросов. Проверьте лимиты: https://docs.io.net/reference/get-started-with-io-intelligence-api.",
@@ -140,231 +147,149 @@ class AIModule(loader.Module):
         self.history = self._db.get(self.strings["name"], "history", [])
 
     def _truncate_history(self):
-        if not self.config["SAVE_HISTORY"]:
-            self.history = []
-        else:
-            limit = self.config["HISTORY_LIMIT"]
-            if limit > 0 and len(self.history) > limit * 2:
-                self.history = self.history[-limit * 2:]
+        limit = self.config["HISTORY_LIMIT"]
+        if limit and len(self.history) > limit * 2:
+            del self.history[:-limit * 2]
         self._db.set(self.strings["name"], "history", self.history)
 
     async def _send_request(self, payload, api_key):
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        }
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.post(API_URL, headers=headers, json=payload, timeout=30) as response:
-                    if response.status == 401:
-                        raise aiohttp.ClientResponseError(
-                            response.request_info,
-                            response.history,
-                            status=401,
-                            message="Invalid or expired API key"
-                        )
+        headers = {"Authorization": f"Bearer {api_key}"}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                async with session.post(API_URL, headers=headers, json=payload) as response:
+                    if response.status in (401, 403):
+                        raise ValueError(self.strings["invalid_api_key"])
                     if response.status == 429:
-                        raise aiohttp.ClientResponseError(
-                            response.request_info,
-                            response.history,
-                            status=429,
-                            message="Rate limit exceeded"
-                        )
-                    if response.status == 400:
-                        raise aiohttp.ClientResponseError(
-                            response.request_info,
-                            response.history,
-                            status=400,
-                            message="Invalid request parameters"
-                        )
+                        raise ValueError(self.strings["rate_limit_exceeded"])
                     response.raise_for_status()
                     data = await response.json()
-                    if "choices" in data and len(data["choices"]) > 0:
-                        content = data["choices"][0]["message"]["content"]
-                        logging.debug(f"API response content: {content}")
-                        return content
-                    return None
-            except aiohttp.ClientResponseError as e:
-                logging.error(f"API request failed: {str(e)}")
-                if e.status == 401:
-                    raise ValueError(self.strings["invalid_api_key"])
-                if e.status == 429:
-                    raise ValueError(self.strings["rate_limit_exceeded"])
-                if e.status == 400:
-                    raise ValueError("Invalid request parameters")
-                raise ValueError(f"HTTP Error: {e.message}")
-            except aiohttp.ClientTimeout:
-                logging.error("API request timed out")
-                raise ValueError("Request timed out after 30 seconds")
-            except aiohttp.ClientError as e:
-                logging.error(f"API client error: {str(e)}")
-                raise ValueError(f"API request failed: {str(e)}")
+        except asyncio.TimeoutError as e:
+            raise ValueError(self.strings["timeout"]) from e
+        except aiohttp.ClientError as e:
+            raise ValueError(str(e)) from e
+
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            return None
+        return content.strip() if isinstance(content, str) else None
 
     async def _send_long_message(self, message: Message, text: str, reply_markup=None):
-        think_pattern = r"<think>(.*?)</think>"
-        think_matches = re.findall(think_pattern, text, re.DOTALL)
-
-        think_text = ""
-        if think_matches:
-            think_text = "\n\n".join([f"<i>{match.strip()}</i>" for match in think_matches])
-
+        think_pattern = r"<\u200b?think>(.*?)<\u200b?/think>"
+        thoughts = re.findall(think_pattern, text, re.DOTALL)
         text = re.sub(think_pattern, "", text, flags=re.DOTALL).strip()
-        text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
+        text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', utils.escape_html(text))
+        full_text = f"{self.strings['response_header']}\n{text}"
+        if thoughts:
+            think_text = "\n\n".join(f"<i>{utils.escape_html(t.strip())}</i>" for t in thoughts)
+            full_text = f"{self.strings['think_header']}\n{think_text}\n\n{full_text}"
 
-        if think_text:
-            full_text = f"{self.strings['think_header']}\n{think_text}\n\n{self.strings['response_header']}\n{text}"
-        else:
-            full_text = f"{self.strings['response_header']}\n{text}"
+        if self.inline.init_complete:
+            if len(full_text) > TG_MSG_LIMIT // 2 and len(full_text.encode("utf-16-le")) > TG_MSG_LIMIT * 2:
+                pages = list(utils.smart_split(*html.parse(full_text), TG_MSG_LIMIT))
+                if await self.inline.list(message, pages, custom_buttons=reply_markup):
+                    return
+            elif await utils.answer(message, full_text, reply_markup=reply_markup):
+                return
+        await utils.answer(message, full_text, parse_mode="html")
 
-        chunks = [full_text[i:i + TG_MSG_LIMIT] for i in range(0, len(full_text), TG_MSG_LIMIT)]
-        for i, chunk in enumerate(chunks):
-            await utils.answer(message, chunk, reply_markup=reply_markup if i == len(chunks) - 1 else None)
-
-    async def clear_history_callback(self, call: BotMessage):
+    async def clear_history_callback(self, call: InlineCall):
         self.history = []
         self._db.set(self.strings["name"], "history", [])
         await call.edit(self.strings["history_cleared"])
 
-    async def close_message_callback(self, call: BotMessage):
+    async def close_message_callback(self, call: InlineCall):
         await call.delete()
 
-    @loader.command(
-        doc="Send a question to AI. Usage: .ai [--no-history] <question>",
-        ru_doc="Отправить вопрос к AI. Использование: .ai [--no-history] <вопрос>"
-    )
+    @loader.command(ru_doc="Отправить вопрос к AI. Использование: .ai [--no-history] <вопрос>")
     async def ai(self, message: Message):
-        args = utils.get_args_raw(message)
+        """Send a question to AI. Usage: .ai [--no-history] <question>"""
+        args = (utils.get_args_raw(message) or "").strip()
+        no_history = args.split(maxsplit=1)[:1] == ["--no-history"]
+        if no_history:
+            args = args.removeprefix("--no-history").strip()
         if not args:
-            await utils.answer(message, self.strings["no_question"], parse_mode="html")
-            return
-        api_key = self.config["API_KEY"].strip()
-        if not api_key:
-            await utils.answer(message, self.strings["no_api_key"].format(prefix=self.get_prefix()), parse_mode="html")
-            return
-        if len(args) > MAX_INPUT_LENGTH:
-            await utils.answer(message, self.strings["input_too_long"].format(length=len(args), max_length=MAX_INPUT_LENGTH), parse_mode="html")
-            return
-        save_to_history = not args.startswith("--no-history") and self.config["SAVE_HISTORY"]
-        if not save_to_history:
-            args = args.replace("--no-history", "").strip()
-        if not args:
-            await utils.answer(message, self.strings["no_question"], parse_mode="html")
-            return
-        await utils.answer(message, self.strings["request_sent"], parse_mode="html")
-        logging.debug(f"Sending request with model: {self.config['MODEL']}")
-        messages = [{"role": "system", "content": self.config["SYSTEM_PROMPT"]}] if self.config["SYSTEM_PROMPT"] else []
-        if save_to_history:
-            self.history.append({"role": "user", "content": args})
-            self._truncate_history()
-            messages.extend(self.history)
-        else:
-            messages.append({"role": "user", "content": args})
-        payload = {
-            "model": self.config["MODEL"],
-            "messages": messages,
-            "temperature": 0.7,
-            "max_completion_tokens": 1000
-        }
-        try:
-            reply = await self._send_request(payload, api_key)
-            if reply:
-                if save_to_history:
-                    self.history.append({"role": "assistant", "content": reply})
-                    self._truncate_history()
-                reply_markup = [
-                    [
-                        {"text": self.strings["clear_history"], "callback": self.clear_history_callback},
-                        {"text": self.strings["close"], "callback": self.close_message_callback}
-                    ]
-                ]
-                await self._send_long_message(message, reply, reply_markup)
-            else:
-                await utils.answer(message, self.strings["empty_response"], parse_mode="html")
-        except ValueError as e:
-            await utils.answer(message, self.strings["request_error"].format(error=str(e)), parse_mode="html")
+            return await utils.answer(message, self.strings["no_question"])
+        await self._ask(message, args, no_history)
 
-    @loader.command(
-        doc="Send file contents to AI. Usage: .txtai [--no-history] (file reply)",
-        ru_doc="Отправить содержимое файла к AI. Использование: .txtai [--no-history] (ответ на файл)"
-    )
+    @loader.command(ru_doc="Отправить содержимое файла к AI. Использование: .txtai [--no-history] (ответ на файл)")
     async def txtai(self, message: Message):
+        """Send file contents to AI. Usage: .txtai [--no-history] (file reply)"""
         reply = await message.get_reply_message()
-        if not reply or not reply.file or not reply.file.name.lower().endswith((".txt", ".md", ".json")):
-            await utils.answer(message, self.strings["no_txt_file"], parse_mode="html")
-            return
-        api_key = self.config["API_KEY"].strip()
-        if not api_key:
-            await utils.answer(message, self.strings["no_api_key"].format(prefix=self.get_prefix()), parse_mode="html")
-            return
-        await utils.answer(message, self.strings["reading_file"], parse_mode="html")
-        file_bytes = await reply.download_media(bytes)
+        if not reply or not reply.file or not (reply.file.name or "").lower().endswith((".txt", ".md", ".json")):
+            return await utils.answer(message, self.strings["no_txt_file"])
+        if not (self.config["API_KEY"] or "").strip():
+            return await utils.answer(message, self.strings["no_api_key"].format(prefix=self.get_prefix()))
+        if (reply.file.size or 0) > MAX_INPUT_LENGTH * 4 + 3:
+            return await utils.answer(message, self.strings["file_too_large"].format(max_length=MAX_INPUT_LENGTH))
+        no_history = (utils.get_args_raw(message) or "").split(maxsplit=1)[:1] == ["--no-history"]
+        await utils.answer(message, self.strings["reading_file"])
         try:
-            file_text = file_bytes.decode("utf-8").strip()
-        except UnicodeDecodeError:
-            await utils.answer(message, "❌ <b>Error:</b> Unable to decode file as UTF-8.", parse_mode="html")
-            return
+            file_bytes = await reply.download_media(bytes)
+            if file_bytes is None:
+                return await utils.answer(message, self.strings["file_error"])
+            file_text = file_bytes.decode("utf-8-sig").strip()
+        except (UnicodeDecodeError, RPCError, OSError, asyncio.TimeoutError):
+            return await utils.answer(message, self.strings["file_error"])
         if not file_text:
-            await utils.answer(message, self.strings["empty_file"], parse_mode="html")
-            return
-        if len(file_text) > MAX_INPUT_LENGTH:
-            await utils.answer(message, self.strings["input_too_long"].format(length=len(file_text), max_length=MAX_INPUT_LENGTH), parse_mode="html")
-            return
-        args = utils.get_args_raw(message)
-        save_to_history = not args.startswith("--no-history") and self.config["SAVE_HISTORY"]
-        if not args.startswith("--no-history"):
-            args = args.replace("--no-history", "").strip()
-        await utils.answer(message, self.strings["request_sent"], parse_mode="html")
-        messages = [{"role": "system", "content": self.config["SYSTEM_PROMPT"]}] if self.config["SYSTEM_PROMPT"] else []
-        if save_to_history:
-            self.history.append({"role": "user", "content": file_text})
-            self._truncate_history()
-            messages.extend(self.history)
-        else:
-            messages.append({"role": "user", "content": file_text})
+            return await utils.answer(message, self.strings["empty_file"])
+        await self._ask(message, file_text, no_history)
+
+    async def _ask(self, message, prompt, no_history):
+        api_key = (self.config["API_KEY"] or "").strip()
+        if not api_key:
+            return await utils.answer(message, self.strings["no_api_key"].format(prefix=self.get_prefix()))
+        if len(prompt) > MAX_INPUT_LENGTH:
+            return await utils.answer(message, self.strings["input_too_long"].format(
+                length=len(prompt), max_length=MAX_INPUT_LENGTH
+            ))
+        await utils.answer(message, self.strings["request_sent"])
+        messages = []
+        if self.config["SYSTEM_PROMPT"]:
+            messages.append({"role": "system", "content": self.config["SYSTEM_PROMPT"]})
+        save = self.config["SAVE_HISTORY"] and not no_history
+        history = self.history
+        if save:
+            limit = self.config["HISTORY_LIMIT"]
+            messages.extend(history[-2 * limit:] if limit and len(history) > 2 * limit else history)
+        question = {"role": "user", "content": prompt}
+        messages.append(question)
         payload = {
             "model": self.config["MODEL"],
             "messages": messages,
             "temperature": 0.7,
-            "max_completion_tokens": 1000
+            "max_completion_tokens": 1000,
         }
         try:
             reply = await self._send_request(payload, api_key)
-            if reply:
-                if save_to_history:
-                    self.history.append({"role": "assistant", "content": reply})
-                    self._truncate_history()
-                reply_markup = [
-                    [
-                        {"text": self.strings["clear_history"], "callback": self.clear_history_callback},
-                        {"text": self.strings["close"], "callback": self.close_message_callback}
-                    ]
-                ]
-                await self._send_long_message(message, reply, reply_markup)
-            else:
-                await utils.answer(message, self.strings["empty_response"], parse_mode="html")
         except ValueError as e:
-            await utils.answer(message, self.strings["request_error"].format(error=str(e)), parse_mode="html")
+            return await utils.answer(message, self.strings["request_error"].format(error=utils.escape_html(str(e))))
+        if not reply:
+            return await utils.answer(message, self.strings["empty_response"])
+        if save and history is self.history and self.config["SAVE_HISTORY"]:
+            history.extend((question, {"role": "assistant", "content": reply}))
+            self._truncate_history()
+        await self._send_long_message(message, reply, [[
+            {"text": self.strings["clear_history"], "callback": self.clear_history_callback},
+            {"text": self.strings["close"], "callback": self.close_message_callback},
+        ]])
 
-    @loader.command(
-        doc="Clear query history. Usage: .clearai",
-        ru_doc="Очистить историю запросов. Использование: .clearai"
-    )
+    @loader.command(ru_doc="Очистить историю запросов. Использование: .clearai")
     async def clearai(self, message: Message):
+        """Clear query history. Usage: .clearai"""
         self.history = []
         self._db.set(self.strings["name"], "history", [])
         await utils.answer(message, self.strings["history_cleared"], parse_mode="html")
 
-    @loader.command(
-        doc="View or change settings. Usage: .aiconfig [--edit]",
-        ru_doc="Просмотреть или изменить настройки. Использование: .aiconfig [--edit]"
-    )
+    @loader.command(ru_doc="Просмотреть или изменить настройки. Использование: .aiconfig [--edit]")
     async def aiconfig(self, message: Message):
+        """View or change settings. Usage: .aiconfig [--edit]"""
         args = utils.get_args_raw(message)
         if args == "--edit":
             await self.invoke("config", "AI", peer=message.peer_id)
             return
-        api_key = self.config["API_KEY"].strip()
-        masked_key = "********" if api_key else "<not set>"
+        api_key = (self.config["API_KEY"] or "").strip()
+        masked_key = "********" if api_key else "&lt;not set&gt;"
         save_history = "Enabled" if self.config["SAVE_HISTORY"] else "Disabled"
         system_prompt = self.config["SYSTEM_PROMPT"][:50] + "..." if len(self.config["SYSTEM_PROMPT"]) > 50 else self.config["SYSTEM_PROMPT"]
         await utils.answer(
@@ -374,17 +299,15 @@ class AIModule(loader.Module):
                 model=self.config["MODEL"],
                 save_history=save_history,
                 history_limit=self.config["HISTORY_LIMIT"],
-                system_prompt=system_prompt or "<not set>"
+                system_prompt=utils.escape_html(system_prompt or "<not set>")
             ),
             parse_mode="html"
         )
 
-    @loader.command(
-        doc="Check the validity of the API key. Usage: .aitest",
-        ru_doc="Проверить валидность API-ключа. Использование: .aitest"
-    )
+    @loader.command(ru_doc="Проверить валидность API-ключа. Использование: .aitest")
     async def aitest(self, message: Message):
-        api_key = self.config["API_KEY"].strip()
+        """Check the validity of the API key. Usage: .aitest"""
+        api_key = (self.config["API_KEY"] or "").strip()
         if not api_key:
             await utils.answer(message, self.strings["no_api_key"].format(prefix=self.get_prefix()), parse_mode="html")
             return
@@ -396,7 +319,7 @@ class AIModule(loader.Module):
             "max_completion_tokens": 10
         }
         try:
-            await self._send_request(payload, api_key)
-            await utils.answer(message, self.strings["test_success"], parse_mode="html")
+            reply = await self._send_request(payload, api_key)
+            await utils.answer(message, self.strings["test_success" if reply else "empty_response"], parse_mode="html")
         except ValueError as e:
-            await utils.answer(message, self.strings["test_failed"].format(error=str(e)), parse_mode="html")
+            await utils.answer(message, self.strings["test_failed"].format(error=utils.escape_html(str(e))), parse_mode="html")

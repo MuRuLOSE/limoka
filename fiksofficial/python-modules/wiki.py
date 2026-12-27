@@ -16,6 +16,9 @@
 
 from .. import loader, utils
 from ..inline.types import InlineQuery
+import asyncio
+from html import escape
+
 import aiohttp
 
 
@@ -55,71 +58,67 @@ class WikiSearchMod(loader.Module):
             )
         )
 
-    @loader.command(doc="[term] - Search Wikipedia for a term", ru_doc="[термин] - Поиск статьи в Википедии по запросу")
+    @loader.command(ru_doc="[термин] - Поиск статьи в Википедии по запросу")
     async def wiki(self, message):
-        query = utils.get_args_raw(message)
+        """[term] - Search Wikipedia for a term"""
+        query = (utils.get_args_raw(message) or "").strip()
         if not query:
             return await utils.answer(message, self.strings("no_query"))
 
-        await utils.answer(message, self.strings("searching").format(query=query))
-
+        label = escape(query[:256])
+        status = await utils.answer(message, self.strings("searching").format(query=label))
         article = await self._get_article_async(query)
         if isinstance(article, str):
-            return await utils.answer(message, self.strings("error").format(error=article))
-        if article is None:
-            return await utils.answer(message, self.strings("not_found").format(query=query))
+            text = self.strings("error").format(error=escape(article))
+        elif article is None:
+            text = self.strings("not_found").format(query=label)
+        else:
+            text = self._article_text(article)
+        await utils.answer(status, text)
 
-        await utils.answer(
-            message,
-            self.strings("article").format(
-                title=article["title"],
-                summary=article["summary"],
-                url=article["url"]
-            )
+    def _article_text(self, article):
+        return self.strings("article").format(
+            title=escape(article["title"]),
+            summary=escape(article["summary"]),
+            url=escape(article["url"]),
         )
 
     async def _get_article_async(self, query):
+        url = f"https://{self.config['lang']}.wikipedia.org/w/api.php"
+        params = {
+            "action": "query", "format": "json", "formatversion": 2,
+            "generator": "search", "gsrsearch": query, "gsrlimit": 1,
+            "prop": "extracts|info", "inprop": "url", "exintro": 1,
+            "explaintext": 1, "exchars": 1200, "redirects": 1,
+        }
+        headers = {"User-Agent": "WikiSearch/1.0 (https://t.me/PyModule) aiohttp"}
         try:
-            lang = self.config["lang"]
-            search_url = f"https://{lang}.wikipedia.org/w/api.php"
-            params = {
-                "action": "query",
-                "format": "json",
-                "list": "search",
-                "srsearch": query,
-                "srlimit": 1
-            }
-            headers = {
-            "User-Agent": "Mozilla/5.0 (Android 10; Mobile; rv:145.0) Gecko/145.0 Firefox/145.0"
-            }
             async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.get(search_url, params=params) as res:
+                async with session.get(url, params=params, timeout=12) as res:
+                    res.raise_for_status()
                     data = await res.json()
-                    results = data.get("query", {}).get("search", [])
-                    if not results:
-                        return None
-
-                title = results[0]["title"]
-                summary_url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{title.replace(' ', '_')}"
-                async with session.get(summary_url) as res:
-                    data = await res.json()
-
-                return {
-                    "title": data.get("title", title),
-                    "summary": data.get("extract", "No summary available"),
-                    "url": data.get("content_urls", {}).get("desktop", {}).get("page", f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}")
-                }
-
-        except Exception as e:
-            return str(e)
+            if "error" in data:
+                return data["error"]["info"]
+            pages = data.get("query", {}).get("pages", [])
+            if not pages or "missing" in pages[0]:
+                return None
+            page = pages[0]
+            return {
+                "title": page["title"],
+                "summary": page.get("extract") or "",
+                "url": page["fullurl"],
+            }
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return str(exc) or type(exc).__name__
 
     @loader.inline_everyone
     async def wiki_inline_handler(self, query: InlineQuery):
         """[term] - Inline Wikipedia search"""
-        if not query.args:
+        term = query.args.strip()
+        if not term:
             return await query.e400()
 
-        article = await self._get_article_async(query.args)
+        article = await self._get_article_async(term)
         if isinstance(article, str):
             return await query.e500()
         if article is None:
@@ -128,9 +127,5 @@ class WikiSearchMod(loader.Module):
         return [{
             "title": self.strings("inline_title").format(title=article["title"]),
             "description": article["summary"][:100],
-            "message": self.strings("article").format(
-                title=article["title"],
-                summary=article["summary"],
-                url=article["url"]
-            )
+            "message": self._article_text(article),
         }]

@@ -14,6 +14,7 @@
 # meta fhsdesc: tool, tools, test, speedtest
 # requires: speedtest-cli
 
+import asyncio
 import speedtest
 from .. import loader, utils
 
@@ -121,6 +122,16 @@ class SpeedTestMod(loader.Module):
                 return "⚫"
         return "⚫"
 
+    async def _measure(self, operation, *args, **kwargs):
+        retries = self.config["retries"]
+        for attempt in range(retries + 1):
+            try:
+                return await asyncio.to_thread(operation, *args, **kwargs)
+            except (speedtest.SpeedtestException, OSError):
+                if attempt == retries:
+                    raise
+                await asyncio.sleep(1)
+
     @loader.command(
         ru_doc="(.st) - Запускает тест скорости интернета",
         en_doc="(.st) - Runs an internet speed test",
@@ -130,17 +141,16 @@ class SpeedTestMod(loader.Module):
         msg = await utils.answer(message, self.strings("starting"))
 
         try:
-            s = speedtest.Speedtest()
-            s.get_best_server()
+            s = await self._measure(speedtest.Speedtest, timeout=self.config["timeout"], secure=True)
             await utils.answer(msg, self.strings("progress_ping"))
-
+            await self._measure(s.get_best_server)
             ping = s.results.ping
 
             await utils.answer(msg, self.strings("progress_download"))
-            download = s.download() / 1_000_000
+            download = await self._measure(s.download) / 1_000_000
 
             await utils.answer(msg, self.strings("progress_upload"))
-            upload = s.upload() / 1_000_000
+            upload = await self._measure(s.upload) / 1_000_000
 
             text = (
                 f"{self.strings('finished')}\n\n"

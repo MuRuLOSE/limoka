@@ -13,6 +13,9 @@
 # meta developer: @pymodule
 # meta fhsdesc: tool, tools, point, auto
 
+from herokutl.helpers import add_surrogate, del_surrogate
+from herokutl.tl import types
+
 from .. import loader, utils
 
 
@@ -53,7 +56,7 @@ class PointSentenceCaseMod(loader.Module):
     @loader.command(ru_doc="{on/off} — включает/выключает модуль")
     async def pointcase(self, message):
         """{on/off} - enables/disables the module"""
-        args = utils.get_args_raw(message).lower()
+        args = utils.get_args_raw(message).strip().lower()
 
         if args == "on":
             self.db.set("PointSentenceCase", "enabled", True)
@@ -75,7 +78,7 @@ class PointSentenceCaseMod(loader.Module):
     @loader.command(ru_doc="{on/off} — включает/выключает игнорирование каналов")
     async def pointcaseignore(self, message):
         """{on/off} - enables/disables ignoring channels"""
-        args = utils.get_args_raw(message).lower()
+        args = utils.get_args_raw(message).strip().lower()
 
         if args == "on":
             self.db.set("PointSentenceCase", "ignore_channels", True)
@@ -90,72 +93,52 @@ class PointSentenceCaseMod(loader.Module):
                 self.strings("ignore_on") if ignore else self.strings("ignore_off"),
             )
 
+    @loader.watcher("only_messages", "out", "no_forwards", "no_inline")
     async def watcher(self, message):
-        if not self.db.get("PointSentenceCase", "enabled", True):
+        if not message.out or not message.raw_text or not self.db.get("PointSentenceCase", "enabled", True):
+            return
+        if message.is_channel and not message.is_group and self.db.get("PointSentenceCase", "ignore_channels", True):
             return
 
-        if not message.out or not message.text:
+        text = message.raw_text
+        if text.lstrip().startswith(tuple(self.get_prefixes())):
             return
 
-        if self.db.get("PointSentenceCase", "ignore_channels", True):
-            try:
-                peer = await message.get_chat()
-                if getattr(peer, "is_channel", False) and not getattr(peer, "is_group", False):
-                    return
-            except Exception:
-                pass
+        # Telegram measures entity offsets in UTF-16 code units. Keep those spans intact.
+        entities = message.entities
+        source = add_surrogate(text) if entities else text
+        protected = set()
+        for entity in entities or ():
+            if isinstance(entity, (
+                types.MessageEntityCode, types.MessageEntityPre, types.MessageEntityUrl,
+                types.MessageEntityEmail, types.MessageEntityMention, types.MessageEntityMentionName,
+                types.MessageEntityHashtag, types.MessageEntityBotCommand, types.MessageEntityCashtag,
+                types.MessageEntityPhone, types.MessageEntityCustomEmoji,
+            )):
+                protected.update(range(entity.offset, entity.offset + entity.length))
 
-        text = message.text.strip()
-        if not text:
-            return
-
-        prefixes = self.get_prefix()
-        if isinstance(prefixes, str):
-            prefixes = [prefixes]
-
-        if any(text.startswith(prefix) for prefix in prefixes):
-            return
-
-        sentence_end_marks = {".", "!", "?", "…"}
-        result = ""
+        result = list(source)
         capitalize_next = True
-
-        for char in text:
-            if capitalize_next and char.isalpha():
-                result += char.upper()
+        for i, char in enumerate(source):
+            if i in protected:
                 capitalize_next = False
-            else:
-                result += char.lower()
-            if char in sentence_end_marks:
+            elif char in ".!?…":
                 capitalize_next = True
-            elif char in {",", ":", "-", "#", "/", '"'}:
+            elif capitalize_next and char.isalpha():
+                upper = char.upper()
+                if not entities or len(upper) == 1:
+                    result[i] = upper
+                capitalize_next = False
+            elif char in ",:-#/":
                 capitalize_next = False
 
-        last_char = result[-1] if result else ""
-        is_special = not last_char.isalnum() and not self.is_emoji(last_char)
+        end = len(source.rstrip())
+        if end and end - 1 not in protected and source[end - 1].isalnum() and len(text) < 4096:
+            result.insert(end, ".")
 
-        if (
-            result
-            and last_char not in sentence_end_marks
-            and not self.is_emoji(last_char)
-            and not is_special
-        ):
-            result += "."
-
-        if result != text:
-            await message.edit(result)
-
-    def is_emoji(self, char: str) -> bool:
-        return any([
-            "\U0001F600" <= char <= "\U0001F64F",
-            "\U0001F300" <= char <= "\U0001F5FF",
-            "\U0001F680" <= char <= "\U0001F6FF",
-            "\U0001F700" <= char <= "\U0001F77F",
-            "\U0001F780" <= char <= "\U0001F7FF",
-            "\U0001F800" <= char <= "\U0001F8FF",
-            "\U0001F900" <= char <= "\U0001F9FF",
-            "\U0001FA00" <= char <= "\U0001FA6F",
-            "\U0001FA70" <= char <= "\U0001FAFF",
-            "\U00002702" <= char <= "\U000027B0",
-            "\U000024C2" <= char <= "\U0001F251",
-        ])
+        updated = "".join(result)
+        if updated != source:
+            await message.edit(
+                del_surrogate(updated) if entities else updated,
+                parse_mode=(lambda t: (t, entities.copy())) if entities else None,
+            )

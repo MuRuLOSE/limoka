@@ -16,7 +16,8 @@
 
 import asyncio
 import logging
-from typing import List, Dict, Any
+from urllib.parse import quote
+from herokutl.extensions import html
 import aiohttp
 from cachetools import TTLCache
 
@@ -134,11 +135,7 @@ class DeviceInfo(loader.Module):
 
     async def client_ready(self, client, db):
         """Initialize aiohttp session on client ready"""
-        self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.config["timeout"])
-        )
-        logger.info("DeviceInfo: aiohttp session initialized")
-        self.client = client  
+        self.session = aiohttp.ClientSession()
 
     async def on_unload(self):
         """Close aiohttp session on module unload"""
@@ -146,359 +143,139 @@ class DeviceInfo(loader.Module):
             await self.session.close()
             logger.info("DeviceInfo: aiohttp session closed")
 
-    async def _resolve_entity(self, call: InlineMessage, message_id: int, chat_id: int = None):
-        """Resolve Telegram entity to Message or int"""
-        if hasattr(call, "message") and call.message:
-            logger.debug("DeviceInfo: Using call.message")
-            return call.message
-        if chat_id:
-            logger.warning(f"DeviceInfo: call.message is None, falling back to chat_id {chat_id}")
-            return chat_id  
-        logger.warning(f"DeviceInfo: call.message and chat_id are None, falling back to message_id {message_id}")
-        return message_id  
+    async def _fetch_json(self, endpoint, params=None, *, status=None):
+        url = f"{self.config['api_base_url'].rstrip('/')}/gsm/{endpoint}"
+        key = (url, tuple((params or {}).items()))
+        if key in self.cache:
+            return self.cache[key]
 
-    async def _fetch_json(self, endpoint: str, params: Dict[str, Any] = None) -> Any:
-        """Fetch JSON from API with retry and caching"""
-        cache_key = f"{endpoint}_{params}" if params else endpoint
-        if cache_key in self.cache:
-            logger.debug(f"Cache hit for {cache_key}")
-            return self.cache[cache_key]
-
-        url = f"{self.config['api_base_url']}/gsm/{endpoint}"
-        params_clean = {k: v for k, v in (params or {}).items() if k != "message"}  
-        for attempt in range(1, self.config["retry_attempts"] + 1):
+        attempts = self.config["retry_attempts"]
+        for attempt in range(1, attempts + 1):
             try:
-                async with self.session.get(url, params=params_clean or None) as resp:
-                    if resp.status != 200:
-                        error_text = await resp.text()
-                        logger.error(f"DeviceInfo: HTTP {resp.status} for {url}: {error_text}")
-                        raise aiohttp.ClientError(f"HTTP {resp.status}: {error_text}")
-                    content_type = resp.headers.get("Content-Type", "")
-                    if "application/json" not in content_type:
-                        error_text = await resp.text()
-                        logger.error(f"DeviceInfo: Invalid content-type {content_type} for {url}: {error_text}")
-                        raise ValueError(f"Invalid content-type: {content_type}")
+                async with self.session.get(url, params=params, timeout=self.config["timeout"]) as resp:
+                    resp.raise_for_status()
                     data = await resp.json()
-                    if data is None:
-                        error_text = await resp.text()
-                        logger.error(f"DeviceInfo: API returned None for {url}: {error_text}")
-                        if endpoint.startswith("search"):
-                            data = []  
-                        else:
-                            data = {}  
-                    if not isinstance(data, (list, dict)):
-                        logger.error(f"DeviceInfo: Unexpected API response type for {url}: {type(data)}")
-                        raise ValueError(f"Unexpected API response type: {type(data)}")
-                    self.cache[cache_key] = data
-                    logger.debug(f"Cache set for {cache_key}")
-                    return data
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
-                logger.warning(f"DeviceInfo: Request failed for {endpoint} (attempt {attempt}): {e}")
-                if attempt < self.config["retry_attempts"]:
-                    if params and "message" in params:
-                        await utils.answer(params["message"], self.strings["retrying"].format(attempt, self.config["retry_attempts"]))
-                    await asyncio.sleep(2 * attempt)
-                else:
-                    logger.error(f"DeviceInfo: API failed after {self.config['retry_attempts']} attempts: {e}")
-                    if endpoint.startswith("search"):
-                        return []  
-                    return {}  
+                if data is None and endpoint == "search":
+                    data = []
+                if not isinstance(data, list if endpoint == "search" else dict):
+                    raise ValueError("Invalid API response")
+                self.cache[key] = data
+                return data
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                if attempt == attempts or (isinstance(exc, aiohttp.ClientResponseError) and 400 <= exc.status < 500):
+                    raise
+                if status is not None:
+                    await utils.answer(status, self.strings["retrying"].format(attempt, attempts))
+                await asyncio.sleep(2 * attempt)
 
-    def _format_essential_info(self, device: Dict[str, Any]) -> str:
-        """Format essential device info (name, network, launch, display, platform, battery)"""
-        info_text = ""
-        if "network" in device:
-            info_text += self.strings["network"].format(device.get("network", "N/A"))
-        if "launced" in device:  
-            info_text += self.strings["launched"].format(
-                device["launced"].get("announced", "N/A"),
-                device["launced"].get("status", "N/A")
-            )
-        if "display" in device:
-            info_text += self.strings["display"].format(
-                device["display"].get("type", "N/A"),
-                device["display"].get("size", "N/A"),
-                device["display"].get("resolution", "N/A"),
-                device["display"].get("protection", "N/A")
-            )
-        if "platform" in device:
-            info_text += self.strings["platform"].format(
-                device["platform"].get("os", "N/A"),
-                device["platform"].get("chipset", "N/A"),
-                device["platform"].get("cpu", "N/A"),
-                device["platform"].get("gpu", "N/A")
-            )
-        if "battery" in device:
-            info_text += self.strings["battery"].format(
-                device["battery"].get("battType", "N/A"),
-                device["battery"].get("charging", "N/A")
-            )
-        return info_text
+    def _error(self, exc):
+        detail = f"HTTP {exc.status}" if isinstance(exc, aiohttp.ClientResponseError) else type(exc).__name__
+        return self.strings["error"].format(detail)
 
-    def _format_section(self, section: str, device: Dict[str, Any]) -> str:
-        """Format a specific section of device info"""
-        if section == "body" and "body" in device:
-            return self.strings["body"].format(
-                device["body"].get("dimension", "N/A"),
-                device["body"].get("weight", "N/A"),
-                device["body"].get("sim", "N/A"),
-                device["body"].get("other", "N/A")
-            )
-        if section == "memory" and "memory" in device:
-            memory = {item.get("label", ""): item.get("value", "N/A") for item in device.get("memory", [])}
-            return self.strings["memory"].format(
-                memory.get("card", "N/A"),
-                memory.get("internal", "N/A"),
-                memory.get("otherMemory", "N/A")
-            )
+    def _format_section(self, section, device):
         if section == "cameras":
-            cam_text = ""
-            if "mainCamera" in device:
-                cam_text += self.strings["main_camera"].format(
-                    device["mainCamera"].get("mainModules", "N/A"),
-                    device["mainCamera"].get("mainFeatures", "N/A"),
-                    device["mainCamera"].get("mainVideo", "N/A")
-                )
-            if "selfieCamera" in device:
-                cam_text += self.strings["selfie_camera"].format(
-                    device["selfieCamera"].get("selfieModules", "N/A"),
-                    device["selfieCamera"].get("selfieFeatures", "N/A"),
-                    device["selfieCamera"].get("selfieVideo", "N/A")
-                )
-            return cam_text
-        if section == "sound" and "sound" in device:
-            return self.strings["sound"].format(
-                device["sound"].get("loudSpeaker", "N/A"),
-                device["sound"].get("audioJack", "N/A"),
-                device["sound"].get("otherSound", "N/A")
-            )
-        if section == "comms" and "comms" in device:
-            return self.strings["comms"].format(
-                device["comms"].get("wlan", "N/A"),
-                device["comms"].get("bluetooth", "N/A"),
-                device["comms"].get("gps", "N/A"),
-                device["comms"].get("nfc", "N/A"),
-                device["comms"].get("infrared", "N/A"),
-                device["comms"].get("radio", "N/A"),
-                device["comms"].get("usb", "N/A")
-            )
-        if section == "sensors" and "sensors" in device:
-            return self.strings["sensors"].format(device.get("sensors", "N/A"))
-        if section == "misc" and "misc" in device:
-            return self.strings["misc"].format(
-                device["misc"].get("colors", "N/A"),
-                device["misc"].get("models", "N/A")
-            )
-        return "N/A"
+            return self._format_section("mainCamera", device) + self._format_section("selfieCamera", device)
+        values = device.get(section)
+        if section == "launched" and not values:
+            values = device.get("launced")
+        if not values:
+            return ""
+        if section in ("network", "sensors"):
+            return self.strings[section].format(utils.escape_html(values))
+        if section == "memory" and isinstance(values, list):
+            values = {item.get("label"): item.get("value") for item in values if isinstance(item, dict)}
+        if not isinstance(values, dict):
+            return ""
+        label, fields = self._sections[section]
+        return self.strings[label].format(*(utils.escape_html(values.get(field) or "N/A") for field in fields))
+
+    _sections = {
+        "launched": ("launched", ("announced", "status")),
+        "display": ("display", ("type", "size", "resolution", "protection")),
+        "platform": ("platform", ("os", "chipset", "cpu", "gpu")),
+        "battery": ("battery", ("battType", "charging")),
+        "body": ("body", ("dimension", "weight", "sim", "other")),
+        "memory": ("memory", ("card", "internal", "otherMemory")),
+        "mainCamera": ("main_camera", ("mainModules", "mainFeatures", "mainVideo")),
+        "selfieCamera": ("selfie_camera", ("selfieModules", "selfieFeatures", "selfieVideo")),
+        "sound": ("sound", ("loudSpeaker", "audioJack", "otherSound")),
+        "comms": ("comms", ("wlan", "bluetooth", "gps", "nfc", "infrared", "radio", "usb")),
+        "misc": ("misc", ("colors", "models")),
+    }
+
+    def _caption(self, device, info):
+        text = self.strings["device_info"].format(utils.escape_html(device.get("name") or "N/A"), info or "N/A")
+        if len(text.encode("utf-16le")) <= 2048:
+            return text
+        plain, entities = html.parse(text)
+        if len(plain.encode("utf-16le")) <= 2048:
+            return text
+        return next(utils.smart_split(plain, entities, length=1023, split_on=())) + "…"
 
     @loader.command(ru_doc="(.di) <название устройства> - Получить информацию о смартфоне", alias="di")
     async def deviceinfo(self, message):
         """(.di) <device name> - Get smartphone info by name"""
-        query = utils.get_args_raw(message).strip()
+        query = (utils.get_args_raw(message) or "").strip()
         if not query:
-            await utils.answer(message, self.strings["no_query"])
-            return
+            return await utils.answer(message, self.strings["no_query"])
 
-        await utils.answer(message, self.strings["searching"].format(query))
+        label = utils.escape_html(query[:256])
+        status = await utils.answer(message, self.strings["searching"].format(label))
         try:
-            devices = await self._fetch_json("search", {"q": query, "message": message})
-            if not devices:  
-                await utils.answer(message, self.strings["no_results"].format(query))
-                return
+            devices = await self._fetch_json("search", {"q": query}, status=status)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            return await utils.answer(status, self._error(exc))
+        results = []
+        for item in devices:
+            if isinstance(item, dict) and item.get("name") and item.get("id"):
+                results.append((str(item["name"]), quote(str(item["id"]), safe="")))
+                if len(results) == self.config["max_results"]:
+                    break
+        if not results:
+            return await utils.answer(status, self.strings["no_results"].format(label))
+        text = self.strings["device_list"].format(len(results), label)
+        await self.inline.form(message=status, text=text, reply_markup=self._buttons(text, results),
+                               ttl=300, force_me=True, silent=True)
 
-            devices = devices[:self.config["max_results"]]
-            button_rows = [[{"text": device["name"], "callback": self.show_device_info, "args": [device["id"], query, message.id, message.chat_id, 0, None]}] for device in devices]
-            await self.inline.list(
-                message=message,
-                strings=[self.strings["device_list"].format(len(devices), query)],
-                custom_buttons=button_rows,
-                ttl=60,
-                force_me=True,  
-                manual_security=True,
-                silent=True
-            )
-        except Exception as e:
-            logger.error(f"DeviceInfo: Failed to fetch search results: {e}")
-            await utils.answer(message, self.strings["error"].format(str(e)))
+    def _buttons(self, text, results):
+        return [[{"text": name, "callback": self.show_device_info, "args": (device_id, text, results)}]
+                for name, device_id in results]
 
-    async def show_device_info(self, call: InlineMessage, device_id: str, query: str, message_id: int, chat_id: int, photo_idx: int, prev_call_id: str = None):
-        """Handle device selection and show essential info with buttons for details"""
-        message = await self._resolve_entity(call, message_id, chat_id)
-        
+    async def back_to_search(self, call: InlineMessage, text, results):
+        await call.edit(text, reply_markup=self._buttons(text, results))
+
+    async def show_device_info(self, call: InlineMessage, device_id, text, results, photo_idx=0):
         try:
-            device = await self._fetch_json(f"info/{device_id}", {"message": message})
-            if not device:  
-                raise ValueError("No device info returned")
-            images_data = await self._fetch_json(f"images/{device_id}", {"message": message})
-            images = images_data.get("images", []) if isinstance(images_data, dict) else []
-
-            info_text = self._format_essential_info(device)
-            full_text = self.strings["device_info"].format(device.get("name", "N/A"), info_text)
-
-            # Truncate for media caption (Telegram limit: 1024 chars)
-            caption = full_text[:1024] + ("..." if len(full_text) > 1024 else "") if images else full_text
-            logger.debug(f"DeviceInfo: Caption length: {len(caption)} characters, photo_idx: {photo_idx}")
-
-            # Buttons for additional sections and photo navigation
-            buttons = [
-                [
-                    {"text": self.strings["show_body"], "callback": self.show_section, "args": ["body", device_id, query, message_id, chat_id, photo_idx]},
-                    {"text": self.strings["show_memory"], "callback": self.show_section, "args": ["memory", device_id, query, message_id, chat_id, photo_idx]},
-                ],
-                [
-                    {"text": self.strings["show_cameras"], "callback": self.show_section, "args": ["cameras", device_id, query, message_id, chat_id, photo_idx]},
-                    {"text": self.strings["show_sound"], "callback": self.show_section, "args": ["sound", device_id, query, message_id, chat_id, photo_idx]},
-                ],
-                [
-                    {"text": self.strings["show_comms"], "callback": self.show_section, "args": ["comms", device_id, query, message_id, chat_id, photo_idx]},
-                    {"text": self.strings["show_sensors"], "callback": self.show_section, "args": ["sensors", device_id, query, message_id, chat_id, photo_idx]},
-                ],
-                [
-                    {"text": self.strings["show_misc"], "callback": self.show_section, "args": ["misc", device_id, query, message_id, chat_id, photo_idx]},
-                ],
-                [
-                    {"text": self.strings["prev_photo"], "callback": self.show_device_info, "args": [device_id, query, message_id, chat_id, max(0, photo_idx - 1), call.id]} if photo_idx > 0 else None,
-                    {"text": self.strings["next_photo"], "callback": self.show_device_info, "args": [device_id, query, message_id, chat_id, min(len(images) - 1, photo_idx + 1), call.id]} if images and photo_idx < len(images) - 1 else None,
-                    {"text": self.strings["back"], "callback": self.back_to_search, "args": [query, message_id, chat_id]},
-                ]
-            ]
-            # Filter out None buttons
-            buttons = [[btn for btn in row if btn] for row in buttons if any(row)]
-
-            # Always edit the message (for device selection or photo navigation)
-            logger.debug(f"DeviceInfo: Editing message for device_id: {device_id}, photo_idx: {photo_idx}, call_id: {call.id}")
-            await call.edit(
-                text=caption,
-                reply_markup=buttons,
-                photo=images[photo_idx] if images else None,
-                disable_web_page_preview=True
-            )
-        except Exception as e:
-            logger.error(f"DeviceInfo: Failed to show device info: {e}")
-            await call.edit(
-                text=self.strings["error"].format(str(e)),
-                reply_markup=[],
-                disable_web_page_preview=True
-            )
-
-    async def show_section(self, call: InlineMessage, section: str, device_id: str, query: str, message_id: int, chat_id: int, photo_idx: int):
-        """Show a specific section of device info"""
-        message = await self._resolve_entity(call, message_id, chat_id)
-        
-        try:
-            device = await self._fetch_json(f"info/{device_id}", {"message": message})
+            device = await self._fetch_json(f"info/{device_id}")
             if not device:
                 raise ValueError("No device info returned")
-            
-            section_text = self._format_section(section, device)
-            full_text = self.strings["device_info"].format(device.get("name", "N/A"), section_text)
-
-            # Truncate for Telegram message limit (4000 chars)
-            full_text = full_text[:4000] + ("..." if len(full_text) > 4000 else "")
-
-            # Buttons for returning to device info
-            buttons = [
-                [{"text": self.strings["back_to_device"], "callback": self.show_device_info, "args": [device_id, query, message_id, chat_id, photo_idx, call.id]}]
-            ]
-
-            # Try to edit the message
-            try:
-                logger.debug(f"DeviceInfo: Editing message for section: {section}, call_id: {call.id}")
-                await call.edit(
-                    text=full_text,
-                    reply_markup=buttons,
-                    photo=None,  # Sections don't include photos to avoid media/text mismatch
-                    disable_web_page_preview=True
-                )
-            except Exception as edit_error:
-                logger.warning(f"DeviceInfo: Failed to edit message for section {section}: {edit_error}")
-                # Fallback to new inline form if edit fails
-                await self.inline.form(
-                    text=full_text,
-                    message=message,
-                    reply_markup=buttons,
-                    ttl=300,
-                    force_me=True,
-                    silent=True
-                )
-        except Exception as e:
-            logger.error(f"DeviceInfo: Failed to show section {section}: {e}")
-            try:
-                await call.edit(
-                    text=self.strings["error"].format(str(e)),
-                    reply_markup=[],
-                    disable_web_page_preview=True
-                )
-            except Exception as edit_error:
-                logger.warning(f"DeviceInfo: Failed to edit error message: {edit_error}")
-                await self.inline.form(
-                    text=self.strings["error"].format(str(e)),
-                    message=message,
-                    silent=True
-                )
-
-    async def back_to_search(self, call: InlineMessage, query: str, message_id: int, chat_id: int):
-        """Handle 'Back' button to return to search results"""
-        message = await self._resolve_entity(call, message_id, chat_id)
-        
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            return await call.edit(self._error(exc), reply_markup=self._buttons(text, results))
         try:
-            devices = await self._fetch_json("search", {"q": query, "message": message})
-            logger.debug(f"DeviceInfo: Fetched {len(devices)} devices for query: {query}")
-            if not devices:  
-                logger.warning(f"DeviceInfo: No devices found for query: {query}")
-                try:
-                    await call.edit(
-                        text=self.strings["no_results"].format(query),
-                        reply_markup=[],
-                        photo=None,
-                        disable_web_page_preview=True
-                    )
-                except Exception as edit_error:
-                    logger.warning(f"DeviceInfo: Failed to edit no_results message: {edit_error}")
-                    await self.inline.form(
-                        text=self.strings["no_results"].format(query),
-                        message=message,
-                        silent=True
-                    )
-                return
+            data = await self._fetch_json(f"images/{device_id}")
+            images = [url for url in data.get("images") or [] if isinstance(url, str) and url.startswith(("https://", "http://"))]
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            images = []
+        if photo_idx >= len(images):
+            photo_idx = 0
 
-            devices = devices[:self.config["max_results"]]
-            button_rows = [[{"text": device["name"], "callback": self.show_device_info, "args": [device["id"], query, message_id, chat_id, 0, None]}] for device in devices]
-            list_text = self.strings["device_list"].format(len(devices), query)
+        info = "".join(self._format_section(key, device) for key in ("network", "launched", "display", "platform", "battery"))
+        caption = self._caption(device, info)
+        args = (device_id, text, results)
+        sections = (("body", "memory"), ("cameras", "sound"), ("comms", "sensors"), ("misc",))
+        buttons = [[{"text": self.strings[f"show_{key}"], "callback": self.show_section,
+                     "args": (key, device, *args, photo_idx)} for key in row] for row in sections]
+        navigation = []
+        for key, index in (("prev_photo", photo_idx - 1), ("next_photo", photo_idx + 1)):
+            if 0 <= index < len(images):
+                navigation.append({"text": self.strings[key], "callback": self.show_device_info, "args": (*args, index)})
+        navigation.append({"text": self.strings["back"], "callback": self.back_to_search, "args": (text, results)})
+        buttons.append(navigation)
+        if images and await call.edit(caption, reply_markup=buttons, photo=images[photo_idx]):
+            return
+        await call.edit(caption, reply_markup=buttons)
 
-            # Try to edit the message
-            try:
-                logger.debug(f"DeviceInfo: Editing message for back_to_search, query: {query}, call_id: {call.id}")
-                await call.edit(
-                    text=list_text,
-                    reply_markup=button_rows,
-                    photo=None,
-                    disable_web_page_preview=True
-                )
-            except Exception as edit_error:
-                logger.warning(f"DeviceInfo: Failed to edit back_to_search message: {edit_error}")
-                await self.inline.list(
-                    message=message_id,
-                    strings=[list_text],
-                    custom_buttons=button_rows,
-                    ttl=60,
-                    force_me=True,
-                    manual_security=True,
-                    silent=True
-                )
-        except Exception as e:
-            logger.error(f"DeviceInfo: Failed to return to search: {e}")
-            try:
-                await call.edit(
-                    text=self.strings["error"].format(str(e)),
-                    reply_markup=[],
-                    photo=None,
-                   disable_web_page_preview=True
-                )
-            except Exception as edit_error:
-                logger.warning(f"DeviceInfo: Failed to edit error message: {edit_error}")
-                await self.inline.form(
-                    text=self.strings["error"].format(str(e)),
-                    message=message,
-                    silent=True
-                )
+    async def show_section(self, call: InlineMessage, section, device, *args):
+        caption = self._caption(device, self._format_section(section, device))
+        back = {"text": self.strings["back_to_device"], "callback": self.show_device_info, "args": args}
+        await call.edit(caption, reply_markup=[[back]])
