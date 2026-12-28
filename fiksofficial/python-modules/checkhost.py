@@ -2,7 +2,6 @@
 from .. import loader, utils
 import aiohttp
 import asyncio
-from ..inline.types import InlineQuery
 
 
 @loader.tds
@@ -41,20 +40,14 @@ class CheckHostMod(loader.Module):
         "unknown_format": "⚠ Неизвестный формат",
     }
 
-    def __init__(self):
-        self._last_host = None
-
     @loader.command(doc="[host] — check host", ru_doc="[хост] — проверить хост")
     async def checkhost(self, message):
-        args = utils.get_args_raw(message)
-        if not args:
+        host = utils.get_args_raw(message).strip()
+        if not host:
             return await utils.answer(message, self.strings("no_target"))
 
-        host = args.strip()
-        self._last_host = host
-
         await self.inline.form(
-            text=self.strings("inline_select").format(host),
+            text=self.strings("inline_select").format(utils.escape_html(host)),
             message=message,
             reply_markup=[
                 [
@@ -73,21 +66,25 @@ class CheckHostMod(loader.Module):
     def _callback(self, check_type: str, host: str):
         async def wrapped(call):
             try:
-                await call.edit(self.strings("checking").format(host, check_type.upper()))
+                label = utils.escape_html(host)
+                await call.edit(self.strings("checking").format(label, check_type.upper()))
                 result = await self._run_check(check_type, host)
-                await call.edit(self.strings("result").format(check_type.upper(), host, result))
-            except Exception as e:
-                await call.edit(self.strings("error").format(str(e)))
+                await call.edit(self.strings("result").format(check_type.upper(), label, result))
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                await call.edit(self.strings("error").format(utils.escape_html(str(e))))
         return wrapped
 
     async def _run_check(self, check_type, target):
-        async with aiohttp.ClientSession(headers={"Accept": "application/json"}) as session:
+        async with aiohttp.ClientSession(
+            headers={"Accept": "application/json"}, timeout=aiohttp.ClientTimeout(total=15),
+            raise_for_status=True,
+        ) as session:
             params = {"host": target, "max_nodes": 3}
             start_url = f"https://check-host.net/check-{check_type}"
             async with session.get(start_url, params=params) as resp:
                 data = await resp.json()
 
-            request_id = data.get("request_id")
+            request_id = data.get("request_id") if isinstance(data, dict) else None
             if not request_id:
                 raise ValueError("API error: no request_id")
 
@@ -104,20 +101,23 @@ class CheckHostMod(loader.Module):
 
         lines = []
         for node, result in data.items():
-            location = node.split(".")[0]
-            if result is None:
-                lines.append(f"🌐 {location}: {self.strings('no_response')}")
-                continue
-
-            if isinstance(result, list) and result:
-                first = result[0]
-                if isinstance(first, list) and len(first) > 1:
-                    lines.append(f"🌐 {location}: {self.strings('ok_response').format(first[1])}")
+            location = utils.escape_html(node.split(".")[0])
+            value = result[0] if isinstance(result, list) and result else result
+            if not value:
+                status = self.strings("no_response")
+            elif isinstance(value, dict):
+                if value.get("error"):
+                    status = self.strings("error").format(utils.escape_html(value["error"]))
                 else:
-                    lines.append(f"🌐 {location}: {self.strings('ok_response').format(first)}")
-            elif isinstance(result, str):
-                lines.append(f"🌐 {location}: {self.strings('ok_response').format(result)}")
+                    status = utils.escape_html(", ".join(f"{k}: {v}" for k, v in value.items()))
+            elif isinstance(value, list) and isinstance(value[0], list):
+                status = utils.escape_html("; ".join(" ".join(map(str, row)) for row in value if isinstance(row, list)))
+            elif isinstance(value, list) and len(value) >= 3:
+                key = "ok_response" if value[0] else "error"
+                status = self.strings(key).format(utils.escape_html(value[2]))
+            elif isinstance(value, str):
+                status = utils.escape_html(value)
             else:
-                lines.append(f"🌐 {location}: {self.strings('unknown_format')}")
-
-        return "\n".join(lines)
+                status = self.strings("unknown_format")
+            lines.append(f"🌐 {location}: {status}")
+        return "\n".join(lines) or self.strings("no_response")

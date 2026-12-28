@@ -5,18 +5,14 @@ __version__ = (1, 0, 1)
 
 import base64
 import logging
-from hashlib import sha256
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from cryptography.exceptions import InvalidSignature
 
-from telethon.tl.types import Message
-from telethon import functions, types
-from typing import Optional
+from herokutl.tl.custom import Message
 
-from .. import loader, utils
+from .. import loader
 
 logger = logging.getLogger(__name__)
 
@@ -55,34 +51,26 @@ class PyInstallMod(loader.Module):
     }
 
     async def on_dlmod(self, client, db):
-        ent = await self.client(functions.users.GetFullUserRequest('@pymodule_bot'))
-        if ent.full_user.blocked:
-            await self.client(functions.contacts.UnblockRequest('@pymodule_bot'))
         await self.client.send_message('@pymodule_bot', '/start')
-        await self.client.delete_dialog('@pymodule_bot')
 
-    async def _load_module(self, url: str, message: Optional[Message] = None):
-        loader_m = self.lookup("loader")
-        await loader_m.download_and_install(url, None)
-
-        if getattr(loader_m, "_fully_loaded", getattr(loader_m, "fully_loaded", False)):
-            getattr(
-                loader_m,
-                "_update_modules_in_db",
-                getattr(loader_m, "update_modules_in_db", lambda: None),
-            )()
+    async def _load_module(self, url: str) -> bool:
+        loader_m = self.lookup("LoaderMod")
+        if not loader_m or not await loader_m.download_and_install(url, None):
+            logger.error("Failed to install %s", url)
+            return False
+        if loader_m.fully_loaded:
+            loader_m.update_modules_in_db()
+        return True
 
     async def watcher(self, message: Message):
         if not isinstance(message, Message):
             return
 
-        if message.sender_id == 7575984561 and message.raw_text.startswith("#install"):
-            await message.delete()
-
+        if message.sender_id == 7575984561 and (message.raw_text or "").startswith("#install:"):
             try:
-                fileref = message.raw_text.split("#install:")[1].strip().splitlines()[0].strip()
-                sig_b64 = message.raw_text.splitlines()[1].strip()
-                sig = base64.b64decode(sig_b64)
+                lines = message.raw_text.splitlines()
+                fileref = lines[0].removeprefix("#install:").strip()
+                sig = base64.b64decode(lines[1].strip(), validate=True)
             except (IndexError, ValueError):
                 logger.error("Invalid #install message format")
                 return
@@ -102,8 +90,8 @@ class PyInstallMod(loader.Module):
                 logger.error(f"Signature verification error: {e}")
                 return
 
-            await self._load_module(
-                f"https://raw.githubusercontent.com/fiksofficial/python-modules/refs/heads/main/{fileref}",
-                message
-            )
-            await self.client.send_message('@pymodule_bot', self.strings['module_downloaded'])
+            if await self._load_module(
+                f"https://raw.githubusercontent.com/fiksofficial/python-modules/main/{fileref}"
+            ):
+                await self.client.send_message('@pymodule_bot', self.strings['module_downloaded'])
+                await message.delete()

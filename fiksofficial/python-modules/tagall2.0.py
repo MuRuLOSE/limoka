@@ -14,9 +14,12 @@
 # meta fhsdesc: tool, tools, admin, tag, alltag, tagall
 
 from .. import loader, utils
-from telethon.tl.types import ChannelParticipantsAdmins, UserStatusRecently, UserStatusOnline, Message
-import typing
+from herokutl.tl.types import ChannelParticipantsAdmins, UserStatusOnline, Message
+from herokutl.errors import RPCError
 import asyncio
+import logging
+
+logger = logging.getLogger(__name__)
 
 @loader.tds
 class TagAllMod(loader.Module):
@@ -26,6 +29,7 @@ class TagAllMod(loader.Module):
         "name": "TagAll 2.0",
         "done": "✅ <b>{}</b> users mentioned",
         "no_users": "⚠️ No users found matching this filter",
+        "failed": "Could not complete mentions. Users already mentioned: {}.",
         "invalid_args": "❌ Invalid command format. Use: .tagall {all/admins/online/active} {text}",
     }
 
@@ -33,6 +37,7 @@ class TagAllMod(loader.Module):
         "_cls_doc": "TagAll 2.0 — умное упоминание участников чата: .tagall {all/admins/online/active} {текст}",
         "done": "✅ Упомянуто <b>{}</b> пользователей",
         "no_users": "⚠️ Не найдено пользователей по данному фильтру",
+        "failed": "Не удалось завершить упоминания. Уже упомянуто: {}.",
         "invalid_args": "❌ Неверный формат команды. Используйте: .tagall {all/admins/online/active} {текст}",
     }
 
@@ -52,60 +57,43 @@ class TagAllMod(loader.Module):
             await utils.answer(message, self.strings["invalid_args"])
             return
 
-        chat = await self.client.get_entity(message.chat_id)
-        tagged = await self._do_tagall(chat, mode, text)
-        if not tagged:
-            await utils.answer(message, self.strings["no_users"])
-            return
+        tagged = 0
+        try:
+            chat = await message.get_chat()
+            users = await self._participants(chat, mode)
+            if not users:
+                return await utils.answer(message, self.strings["no_users"])
+
+            title = utils.escape_html(text)
+            for i in range(0, len(users), 5):
+                batch = users[i:i + 5]
+                mentions = " ".join(
+                    f"<span class='tg-spoiler'><a href='tg://user?id={u.id}'>{utils.escape_html(u.first_name or 'User')}</a></span>"
+                    for u in batch
+                )
+                await self.client.send_message(chat, f"<b>{title}</b>\n{mentions}", link_preview=False, parse_mode="html")
+                tagged += len(batch)
+                if tagged < len(users):
+                    await asyncio.sleep(2)
+        except (RPCError, ValueError, OSError):
+            logger.exception("Could not complete mentions")
+            return await utils.answer(message, self.strings["failed"].format(tagged))
         await utils.answer(message, self.strings["done"].format(tagged))
 
-    async def _do_tagall(self, chat, filter_: str, text: str = "") -> typing.Optional[int]:
-        users = []
+    async def _participants(self, chat, mode):
+        if mode == "active":
+            users = {}
+            async for msg in self.client.iter_messages(chat, limit=50):
+                if not msg.sender_id or msg.sender_id < 0 or msg.sender_id in users:
+                    continue
+                sender = await msg.get_sender()
+                if sender and not sender.bot and not sender.deleted:
+                    users[sender.id] = sender
+            return list(users.values())
 
-        try:
-            if filter_ == "all":
-                async for user in self.client.iter_participants(chat):
-                    if not user.bot:
-                        users.append(user)
-
-            elif filter_ == "admins":
-                async for user in self.client.iter_participants(chat, filter=ChannelParticipantsAdmins):
-                    if not user.bot:
-                        users.append(user)
-
-            elif filter_ == "online":
-                async for user in self.client.iter_participants(chat):
-                    if not user.bot and isinstance(user.status, (UserStatusRecently, UserStatusOnline)):
-                        users.append(user)
-
-            elif filter_ == "active":
-                user_ids = set()
-                async for msg in self.client.iter_messages(chat, limit=50):
-                    if msg.sender_id and msg.sender_id not in user_ids:
-                        try:
-                            user = await self.client.get_entity(msg.sender_id)
-                            if not user.bot:
-                                users.append(user)
-                                user_ids.add(msg.sender_id)
-                        except Exception:
-                            continue
-
-            if not users:
-                return None
-
-            batch_size = 5
-            tagged = 0
-            for i in range(0, len(users), batch_size):
-                batch = users[i:i + batch_size]
-                mentions = " ".join([f"<span class='tg-spoiler'><a href='tg://user?id={u.id}'>{u.first_name or 'User'}</a></span>" for u in batch])
-                msg_text = f"<b>{text}</b>\n{mentions}" if text else mentions
-                await self.client.send_message(chat, msg_text, link_preview=False, parse_mode="html")
-                tagged += len(batch)
-                if i + batch_size < len(users):
-                    await asyncio.sleep(2)
-
-            return tagged
-
-        except Exception as e:
-            self._log.error(f"Error in tagall: {e}")
-            return None
+        admins = ChannelParticipantsAdmins() if mode == "admins" else None
+        return [
+            user async for user in self.client.iter_participants(chat, filter=admins)
+            if not user.bot and not user.deleted
+            and (mode != "online" or isinstance(user.status, UserStatusOnline))
+        ]

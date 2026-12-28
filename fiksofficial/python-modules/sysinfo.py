@@ -15,8 +15,14 @@
 # requires: psutil
 
 from .. import loader, utils
-import platform, psutil, socket, time, getpass, telethon
-import os
+import asyncio
+import getpass
+import platform
+import socket
+import time
+
+import herokutl
+import psutil
 
 def bytes2human(n):
     symbols = ('B','K','M','G','T','P')
@@ -37,7 +43,8 @@ def get_distro_info():
             data = dict(line.strip().split("=", 1) for line in f if "=" in line)
         name = data.get("PRETTY_NAME", data.get("NAME", "Unknown")).strip('"')
         ver = data.get("VERSION_ID", "").strip('"')
-    except: pass
+    except OSError:
+        pass
     return name, ver
 
 def get_cpu_model():
@@ -46,7 +53,8 @@ def get_cpu_model():
             for line in f:
                 if "model name" in line:
                     return line.split(":",1)[1].strip()
-    except: pass
+    except OSError:
+        pass
     return platform.processor() or "Unknown"
 
 @loader.tds
@@ -56,15 +64,20 @@ class SysInfoMod(loader.Module):
 
     @loader.command(doc="🔧 Shows information about the system.", ru_doc="🔧 Показывает информацию о системе.")
     async def sysinfo(self, message):
-        me = await message.client.get_me()
-        is_saved = message.chat_id == me.id
+        text = await asyncio.to_thread(self._report, message.chat_id == self.tg_id)
+        await utils.answer(message, text)
 
+    @staticmethod
+    def _report(is_saved):
         uname = platform.uname()
         boot = psutil.boot_time()
         uptime = time.time() - boot
-        freq = psutil.cpu_freq()
+        try:
+            freq = psutil.cpu_freq()
+        except (OSError, NotImplementedError):
+            freq = None
         load = psutil.cpu_percent(interval=0.5)
-        user = getpass.getuser()
+        user = utils.escape_html(getpass.getuser()) if is_saved else "—"
         vm, sm = psutil.virtual_memory(), psutil.swap_memory()
         net = psutil.net_io_counters()
         io = psutil.disk_io_counters()
@@ -72,24 +85,19 @@ class SysInfoMod(loader.Module):
         distro_name, distro_ver = get_distro_info()
         cpu_model = get_cpu_model()
 
-        ip_addrs = []
-        mac_addrs = []
         net_info = []
-
-        for iface, addrs in psutil.net_if_addrs().items():
+        for iface, addrs in (psutil.net_if_addrs().items() if is_saved else ()):
             ip = mac = "—"
             for addr in addrs:
                 if addr.family == socket.AF_INET:
                     ip = addr.address
-                    ip_addrs.append(ip)
-                elif hasattr(socket, 'AF_PACKET') and addr.family == socket.AF_PACKET:
+                elif addr.family == psutil.AF_LINK:
                     mac = addr.address
-                    mac_addrs.append(mac)
-            net_info.append(f"<b>{iface}</b>: IP <code>{ip}</code>, MAC <code>{mac}</code>")
+            net_info.append(f"<b>{utils.escape_html(iface)}</b>: IP <code>{ip}</code>, MAC <code>{mac}</code>")
 
         freq_str = f"{freq.current:.0f} MHz" if freq else "N/A"
 
-        text = (
+        return (
 f"<blockquote><emoji document_id=5776118099812028333>📟</emoji> <b>System Info</b>\n\n"
 
 f"<emoji document_id=5215186239853964761>🖥️</emoji> <u><b>ОС и система:</b></u>\n"
@@ -100,7 +108,7 @@ f"<b>Arch:</b> <code>{uname.machine}</code>\n"
 f"<b>User:</b> <code>{user}</code>\n\n"
 
 f"<emoji document_id=5341715473882955310>⚙️</emoji> <u><b>CPU:</b></u>\n"
-f"<b>Model:</b> <code>{cpu_model}</code>\n"
+f"<b>Model:</b> <code>{utils.escape_html(cpu_model)}</code>\n"
 f"<b>Cores:</b> <code>{psutil.cpu_count(logical=False)}/{psutil.cpu_count(logical=True)}</code>\n"
 f"<b>Freq:</b> <code>{freq_str}</code>\n"
 f"<b>Load:</b> <code>{load}%</code>\n\n"
@@ -110,12 +118,12 @@ f"<b>Used:</b> <code>{bytes2human(vm.used)}</code> / <code>{bytes2human(vm.total
 f"<b>Swap:</b> <code>{bytes2human(sm.used)}</code> / <code>{bytes2human(sm.total)}</code>\n\n"
 
 f"<emoji document_id=5462956611033117422>💾</emoji> <u><b>Диск:</b></u>\n"
-f"<b>Read:</b> <code>{bytes2human(io.read_bytes)}</code>\n"
-f"<b>Write:</b> <code>{bytes2human(io.write_bytes)}</code>\n\n"
+f"<b>Read:</b> <code>{bytes2human(io.read_bytes) if io else 'N/A'}</code>\n"
+f"<b>Write:</b> <code>{bytes2human(io.write_bytes) if io else 'N/A'}</code>\n\n"
 
 f"<emoji document_id=5321141214735508486>📡</emoji> <u><b>Сеть:</b></u>\n"
-f"<b>Recv:</b> <code>{bytes2human(net.bytes_recv)}</code>\n"
-f"<b>Sent:</b> <code>{bytes2human(net.bytes_sent)}</code>\n"
+f"<b>Recv:</b> <code>{bytes2human(net.bytes_recv) if net else 'N/A'}</code>\n"
+f"<b>Sent:</b> <code>{bytes2human(net.bytes_sent) if net else 'N/A'}</code>\n"
 f"{chr(10).join(net_info)}\n\n"
 
 f"<emoji document_id=5382194935057372936>⏱</emoji> <u><b>Аптайм:</b></u>\n"
@@ -124,7 +132,5 @@ f"<b>Uptime:</b> <code>{format_uptime(uptime)}</code>\n\n"
 
 f"<emoji document_id=5854908544712707500>📦</emoji> <u><b>Версии:</b></u>\n"
 f"<b>Python:</b> <code>{platform.python_version()}</code>\n"
-f"<b>Telethon:</b> <code>{telethon.__version__}</code></blockquote>"
+f"<b>HerokuTL:</b> <code>{herokutl.__version__}</code></blockquote>"
         )
-
-        await utils.answer(message, text)

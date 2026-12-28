@@ -23,7 +23,7 @@ from herokutl.tl.functions.channels import (
 from herokutl.tl.types import (
     ChatBannedRights,
     ChannelParticipantsSearch,
-    MessageService,
+    ChannelParticipant,
     MessageActionChatAddUser,
     MessageActionChatJoinedByLink,
     MessageActionChatJoinedByRequest,
@@ -102,10 +102,7 @@ class LateBanMod(loader.Module):
         "nobody":    "✅ Участников, вступивших после <b>{dt}</b>, не найдено.",
     }
 
-    async def client_ready(self):
-        pass
-
-    @loader.command(ru_doc="<DD.MM.YYYY [HH:MM] | HH:MM> - Забанить всех, кто присоединился после определённой даты/времени.")
+    @loader.command(ru_doc="<DD.MM.YYYY [HH:MM] | HH:MM> (UTC) - Забанить всех, кто присоединился после определённой даты/времени.")
     async def latebancmd(self, message):
         """<DD.MM.YYYY [HH:MM] | HH:MM> — ban all who joined after this date/time"""
         args = utils.get_args_raw(message).strip()
@@ -125,7 +122,7 @@ class LateBanMod(loader.Module):
         if not getattr(perms, "ban_users", False):
             return await utils.answer(message, self.strings["no_rights"])
 
-        dt_str = cutoff.strftime("%d.%m.%Y %H:%M")
+        dt_str = cutoff.strftime("%d.%m.%Y %H:%M UTC")
         await utils.answer(message, self.strings["scanning"].format(dt=dt_str))
 
         targets = await self._collect_targets(chat, cutoff, me.id)
@@ -140,7 +137,7 @@ class LateBanMod(loader.Module):
                 {
                     "text": self.strings["btn_ban"].format(count=len(targets)),
                     "callback": self._do_ban,
-                    "args": (chat, targets, dt_str, cutoff),
+                    "args": (chat, targets, cutoff),
                 },
                 {
                     "text": self.strings["btn_cancel"],
@@ -151,7 +148,7 @@ class LateBanMod(loader.Module):
         )
 
     async def _collect_targets(self, chat, cutoff: datetime, my_id: int) -> list:
-        targets = []
+        targets = {}
         offset  = 0
         limit   = 200
 
@@ -169,7 +166,9 @@ class LateBanMod(loader.Module):
             users_map = {u.id: u for u in res.users}
 
             for p in res.participants:
-                joined = getattr(p, "date", None)
+                if not isinstance(p, ChannelParticipant):
+                    continue
+                joined = p.date
                 if joined is None:
                     continue
                 if joined.tzinfo is None:
@@ -183,32 +182,29 @@ class LateBanMod(loader.Module):
                     continue
                 if getattr(user, "bot", False):
                     continue
-                if p.__class__.__name__ in ("ChannelParticipantAdmin", "ChannelParticipantCreator"):
-                    continue
-
-                targets.append(uid)
+                targets[uid] = user
 
             if len(res.participants) < limit:
                 break
             offset += limit
             await asyncio.sleep(0.3)
 
-        return targets
+        return list(targets.values())
 
-    async def _do_ban(self, call, chat, targets: list, dt_str: str, cutoff: datetime):
+    async def _do_ban(self, call, chat, targets: list, cutoff: datetime):
         await call.edit(self.strings["banning"].format(count=len(targets)))
 
         banned     = 0
         skipped    = 0
         banned_ids = set()
 
-        for i, uid in enumerate(targets, 1):
+        for i, user in enumerate(targets, 1):
             try:
-                await self._client(EditBannedRequest(chat, uid, _BAN))
+                await self._client(EditBannedRequest(chat, user, _BAN))
                 banned += 1
-                banned_ids.add(uid)
+                banned_ids.add(user.id)
             except Exception as e:
-                logger.warning("LateBan: skip %s — %s", uid, e)
+                logger.warning("LateBan: skip %s — %s", user.id, e)
                 skipped += 1
 
             if i % 10 == 0:
@@ -230,6 +226,8 @@ class LateBanMod(loader.Module):
     async def _delete_join_messages(
         self, chat, banned_ids: set, cutoff: datetime
     ) -> int:
+        if not banned_ids:
+            return 0
         _JOIN_ACTIONS = (
             MessageActionChatAddUser,
             MessageActionChatJoinedByLink,
@@ -238,17 +236,11 @@ class LateBanMod(loader.Module):
         to_delete = []
 
         try:
-            async for msg in self._client.iter_messages(
-                chat,
-                filter=MessageService,
-                reverse=False,
-                limit=None,
-                offset_date=None,
-            ):
+            async for msg in self._client.iter_messages(chat, limit=None):
                 ts = msg.date
                 if ts.tzinfo is None:
                     ts = ts.replace(tzinfo=timezone.utc)
-                if ts < cutoff:
+                if ts <= cutoff:
                     break
 
                 action = getattr(msg, "action", None)
@@ -256,7 +248,7 @@ class LateBanMod(loader.Module):
                     continue
 
                 if isinstance(action, MessageActionChatAddUser):
-                    if any(uid in banned_ids for uid in action.users):
+                    if action.users and banned_ids.issuperset(action.users):
                         to_delete.append(msg.id)
                 else:
                     sender_id = getattr(msg, "from_id", None)
