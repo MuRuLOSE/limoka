@@ -16,8 +16,17 @@
 from .. import loader, utils
 import math
 import ast
+import operator
 
 from ..inline.types import InlineQuery
+
+
+_OPERATORS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod, ast.Pow: operator.pow,
+    ast.UAdd: operator.pos, ast.USub: operator.neg,
+}
 
 
 @loader.tds
@@ -51,20 +60,51 @@ class CalcMod(loader.Module):
             "max": max,
         })
 
+    def _evaluate(self, node):
+        if isinstance(node, ast.Constant):
+            value = node.value
+        elif isinstance(node, ast.Name):
+            value = self._math_context.get(node.id)
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in _OPERATORS:
+            value = _OPERATORS[type(node.op)](self._evaluate(node.operand))
+        elif isinstance(node, ast.BinOp) and type(node.op) in _OPERATORS:
+            left, right = self._evaluate(node.left), self._evaluate(node.right)
+            if isinstance(node.op, ast.Pow) and (
+                abs(right) > 4096
+                or isinstance(left, int) and isinstance(right, int) and (left.bit_length() - 1) * right >= 4096
+            ):
+                raise ValueError("Exponent too large")
+            value = _OPERATORS[type(node.op)](left, right)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            func = self._math_context.get(node.func.id)
+            if not callable(func):
+                raise ValueError("Invalid function")
+            args = [self._evaluate(arg) for arg in node.args]
+            if func in (math.factorial, math.comb, math.perm) and args and abs(args[0]) > 4096:
+                raise ValueError("Argument too large")
+            if func is round and len(args) == 2 and abs(args[1]) > 4096:
+                raise ValueError("Precision too large")
+            value = func(*args)
+        else:
+            raise ValueError("Invalid expression")
+        if type(value) not in (int, float, complex):
+            raise ValueError("Expected a number")
+        if isinstance(value, int) and value.bit_length() > 4096:
+            raise ValueError("Result too large")
+        return value
+
     def safe_eval(self, expr: str):
         try:
-            tree = ast.parse(expr, mode="eval")
-            for node in ast.walk(tree):
-                if not isinstance(node, (
-                    ast.Expression, ast.Call, ast.Name, ast.Load,
-                    ast.BinOp, ast.UnaryOp, ast.Num, ast.Constant,
-                    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod,
-                    ast.Pow, ast.USub, ast.UAdd, ast.FloorDiv
-                )):
-                    return "🚫 Invalid expression"
-            return eval(compile(tree, "<calc>", "eval"), {"__builtins__": {}}, self._math_context)
-        except Exception as e:
+            if len(expr) > 512:
+                raise ValueError("Expression too long")
+            return self._evaluate(ast.parse(expr.strip(), mode="eval").body)
+        except (ArithmeticError, ValueError, TypeError, SyntaxError, RecursionError) as e:
             return f"🚫 Error: {e}"
+
+    def _result(self, expr, result):
+        return self.strings("calc_result").format(
+            expr=utils.escape_html(expr), result=utils.escape_html(result)
+        )
 
     @loader.command(doc="[Math Expression] - Calculate a math expression", ru_doc="[Выражение] - Вычислить выражение")
     async def calc(self, message):
@@ -73,7 +113,7 @@ class CalcMod(loader.Module):
             return await utils.answer(message, self.strings("no_expr"))
 
         result = self.safe_eval(expr)
-        await utils.answer(message, self.strings("calc_result").format(expr=expr, result=result))
+        await utils.answer(message, self._result(expr, result))
 
     @loader.inline_everyone
     async def calc_inline_handler(self, query: InlineQuery):
@@ -93,6 +133,6 @@ class CalcMod(loader.Module):
             {
                 "title": self.strings("inline_title").format(expr=expr),
                 "description": self.strings("inline_desc").format(result=result),
-                "message": self.strings("calc_result").format(expr=expr, result=result),
+                "message": self._result(expr, result),
             }
         ]

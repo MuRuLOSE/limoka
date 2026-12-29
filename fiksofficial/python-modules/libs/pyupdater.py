@@ -24,30 +24,24 @@ from .. import loader
 
 logger = logging.getLogger(__name__)
 
-BLOB_RE = re.compile(r"https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)")
-RAW_RE  = re.compile(r"https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)")
+GITHUB_URL = re.compile(
+    r"https://(?:github\.com/([^/]+)/([^/]+)/blob|raw\.githubusercontent\.com/([^/]+)/([^/]+))"
+    r"/(?:refs/heads/)?([^/?#]+)/([^?#]+\.py)(?:[?#].*)?"
+)
 
 API_BASE     = "https://37a5bcc11453.vps.myjino.ru"
 BOT_USERNAME = "pyupdater_bot"
-GITHUB_TOKEN = ""
 
 TOKEN_DB_KEY = "user_token"
 TOKEN_PREFIX = "pyut_"
 
 
 def _parse(url: str):
-    for pat in (BLOB_RE, RAW_RE):
-        m = pat.match(url.strip())
-        if m:
-            return m.groups()
-    return None
-
-
-def _gh_headers() -> dict:
-    h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-    if GITHUB_TOKEN:
-        h["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-    return h
+    match = GITHUB_URL.fullmatch(url.strip())
+    if not match:
+        return None
+    owner, repo, raw_owner, raw_repo, branch, path = match.groups()
+    return owner or raw_owner, repo or raw_repo, branch, path
 
 
 def _sign(secret_key: str, api_key: str) -> str:
@@ -58,7 +52,7 @@ def _sign(secret_key: str, api_key: str) -> str:
 
 class PyUpdaterLib(loader.Library):
     developer = "@pyupdater"
-    version = (1, 0, 0)
+    version = (1, 0, 1)
 
     async def init(self):
         await self._refresh_token()
@@ -74,9 +68,9 @@ class PyUpdaterLib(loader.Library):
                 msgs = await self.client.get_messages(BOT_USERNAME, limit=1)
                 if (
                     msgs
-                    and msgs[0].id != sent.id
-                    and msgs[0].text
-                    and msgs[0].text.startswith(TOKEN_PREFIX)
+                    and msgs[0].id > sent.id
+                    and not msgs[0].out
+                    and (msgs[0].raw_text or "").startswith(TOKEN_PREFIX)
                 ):
                     response = msgs[0]
                     break
@@ -85,7 +79,7 @@ class PyUpdaterLib(loader.Library):
                 logger.warning("PyUpdater: не получили токен от бота")
                 return
 
-            self._lib_set(TOKEN_DB_KEY, response.text.strip())
+            self._lib_set(TOKEN_DB_KEY, response.raw_text.strip())
             logger.info("PyUpdater: токен обновлён")
 
             async def _cleanup():
@@ -116,65 +110,19 @@ class PyUpdaterLib(loader.Library):
         owner, repo, branch, path = parts
         module_name = module.strings["name"]
 
-        asyncio.create_task(self._ping(api_key, secret_key, module.tg_id, module_name))
-        asyncio.create_task(self._maybe_confirm_test(api_key, module.tg_id))
+        module.create_task(self._ping(api_key, secret_key, module.tg_id, module_name))
+        module.create_task(self._maybe_confirm_test(api_key, module.tg_id))
 
-        commits_url = (
-            f"https://api.github.com/repos/{owner}/{repo}/commits"
-            f"?path={path}&sha={branch}&per_page=1"
-        )
-        raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
-        db_key = f"pyu_sha_{owner}_{repo}_{path.replace('/', '_')}"
-        saved_sha: str = module._db.get(module_name, db_key, "")
-
-        try:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    commits_url,
-                    headers=_gh_headers(),
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    if resp.status in (403, 429):
-                        logger.warning("PyUpdater: GitHub rate limit for %s", module_name)
-                        return
-                    resp.raise_for_status()
-                    commits = await resp.json()
-
-                if not commits:
-                    return
-
-                latest_sha: str = commits[0]["sha"]
-                if latest_sha == saved_sha:
-                    return
-
-                async with session.get(
-                    raw_url,
-                    headers=_gh_headers(),
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as resp:
-                    resp.raise_for_status()
-                    new_code = await resp.text()
-
-        except asyncio.TimeoutError:
-            logger.warning("PyUpdater: timeout for %s", module_name)
-            return
-        except Exception:
-            logger.exception("PyUpdater: error checking %s", module_name)
-            return
-
-        module._db.set(module_name, db_key, latest_sha)
-        logger.info("PyUpdater: reloading %s (commit %s)", module_name, latest_sha[:7])
-
-        loader_mod = next(
-            (m for m in module.allmodules.modules if m.__class__.__name__ == "LoaderMod"),
-            None,
-        )
-        if loader_mod is None:
+        loader_mod = self.lookup("LoaderMod")
+        if not loader_mod:
             logger.error("PyUpdater: LoaderMod not found")
             return
 
-        asyncio.create_task(loader_mod.load_module(new_code, None, save_fs=True))
+        # Keep Heroku's cache key and respect the owner's ignored/approved updates.
+        origin = module.__origin__
+        if _parse(origin) != parts or origin.startswith("https://github.com/"):
+            origin = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+        await loader_mod._check_module_update(origin, cached_doc=module.__source__)
 
     async def _maybe_confirm_test(self, api_key: str, user_tg_id: int) -> None:
         try:
