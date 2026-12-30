@@ -12,6 +12,7 @@
 
 # meta developer: @pymodule
 
+import asyncio
 import logging
 import platform
 import socket
@@ -20,11 +21,16 @@ import time
 import aiohttp
 import psutil
 from datetime import datetime, timezone, timedelta
+from html import escape
+from string import Formatter
+from types import MethodType
+from urllib.parse import quote
 from typing import Optional, Any
 from collections import OrderedDict
 
 from .. import loader, utils, validators
-from herokutl.tl.functions.users import GetFullUserRequest
+from herokutl.errors import RPCError
+from herokutl.tl.functions.help import GetPremiumPromoRequest
 from herokutl.tl.functions.payments import GetStarsStatusRequest
 
 logger = logging.getLogger(__name__)
@@ -41,11 +47,11 @@ class LRUCache:
         self.ttl = ttl
         self.timestamps = {}
 
-    def get(self, key: str) -> Optional[Any]:
+    def get(self, key: str | tuple) -> Optional[Any]:
         if key not in self.cache:
             return None
 
-        if time.time() - self.timestamps[key] > self.ttl:
+        if time.monotonic() - self.timestamps[key] >= self.ttl:
             del self.cache[key]
             del self.timestamps[key]
             return None
@@ -53,14 +59,16 @@ class LRUCache:
         self.cache.move_to_end(key)
         return self.cache[key]
 
-    def set(self, key: str, value: Any):
-        if len(self.cache) >= self.max_size:
+    def set(self, key: str | tuple, value: Any):
+        if key in self.cache:
+            self.cache.move_to_end(key)
+        elif len(self.cache) >= self.max_size:
             oldest = next(iter(self.cache))
             del self.cache[oldest]
             del self.timestamps[oldest]
 
         self.cache[key] = value
-        self.timestamps[key] = time.time()
+        self.timestamps[key] = time.monotonic()
 
 
 @loader.tds
@@ -78,6 +86,7 @@ class PlaceholdersMod(loader.Module):
         "cat_system": "Система",
         "cat_datetime": "Дата и время",
         "cat_weather": "Погода",
+        "weather_lang": "ru",
         "cat_personal": "Личное",
         "cat_music": "Музыка",
         "cat_github": "GitHub",
@@ -201,7 +210,7 @@ class PlaceholdersMod(loader.Module):
         "w_wind_na": "?? км/ч",
         "nothing_playing": "🎵 Ничего не играет",
         "not_specified": "Не указан",
-        "specify_lastfm": "Укажите Last.FM username",
+        "specify_lastfm": "Укажите имя пользователя и API-ключ Last.FM в настройках",
         "lastfm_stats_unavailable": "Статистика недоступна",
         "scrobbles": "🎵 {} скробблов",
         "dash": "—",
@@ -259,6 +268,7 @@ class PlaceholdersMod(loader.Module):
         "cat_system": "System",
         "cat_datetime": "Date & Time",
         "cat_weather": "Weather",
+        "weather_lang": "en",
         "cat_personal": "Personal",
         "cat_music": "Music",
         "cat_github": "GitHub",
@@ -382,7 +392,7 @@ class PlaceholdersMod(loader.Module):
         "w_wind_na": "?? km/h",
         "nothing_playing": "🎵 Nothing playing",
         "not_specified": "Not set",
-        "specify_lastfm": "Set Last.FM username in config",
+        "specify_lastfm": "Set Last.FM username and API key in config",
         "lastfm_stats_unavailable": "Stats unavailable",
         "scrobbles": "🎵 {} scrobbles",
         "dash": "—",
@@ -438,7 +448,7 @@ class PlaceholdersMod(loader.Module):
                 "timezone",
                 5,
                 "Часовой пояс (offset от UTC)",
-                validator=validators.Integer(),
+                validator=validators.Integer(minimum=-12, maximum=14),
             ),
             loader.ConfigValue(
                 "weather_city",
@@ -454,9 +464,9 @@ class PlaceholdersMod(loader.Module):
             ),
             loader.ConfigValue(
                 "lastfm_api_key",
-                "460cda35be2fbf4f28e8ea7a38580730",
-                "Last.FM API key",
-                validator=validators.String(),
+                "",
+                "Last.FM API key (https://www.last.fm/api/account/create)",
+                validator=validators.Hidden(),
             ),
             loader.ConfigValue(
                 "crypto_address",
@@ -468,7 +478,7 @@ class PlaceholdersMod(loader.Module):
                 "card_number",
                 "**** **** **** ****",
                 "Номер карты",
-                validator=validators.String(),
+                validator=validators.Hidden(),
             ),
             loader.ConfigValue(
                 "donate_site",
@@ -520,25 +530,17 @@ class PlaceholdersMod(loader.Module):
             ),
         )
         self.cache = LRUCache(max_size=150, ttl=300)
+        self.session = None
+
+    @property
+    def tz(self):
+        return timezone(timedelta(hours=self.config["timezone"]))
 
     async def client_ready(self, client, db):
         self._client = client
-        self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=15)
-        )
-
         self.me = await client.get_me()
-        self.full_me = await client(GetFullUserRequest(self.me))
-
-        self._started_at = time.time()
-        self.tz = timezone(timedelta(hours=self.config["timezone"]))
-
-        try:
-            psutil.cpu_percent(interval=None)
-        except Exception:
-            pass
-
         self._register_placeholders()
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
 
     # ==================== Команды ====================
 
@@ -550,16 +552,22 @@ class PlaceholdersMod(loader.Module):
             await utils.answer(message, self.strings["phtest_usage"])
             return
 
-        data = {}
         try:
-            data = await utils.get_placeholders(data, args)
-            out = args.format(**data)
+            fields = []
+            for _, name, spec, conversion in Formatter().parse(args):
+                if name is None:
+                    continue
+                if not name.isidentifier() or spec or conversion:
+                    raise ValueError(name)
+                fields.append("{" + name + "}")
+            data = await utils.get_placeholders({}, "".join(fields))
+            out = args.format_map(data)
         except KeyError as e:
-            out = self.strings["phtest_unknown"].format(e)
-        except Exception as e:
-            out = self.strings["phtest_error"].format(e)
+            out = self.strings["phtest_unknown"].format(utils.escape_html(str(e)))
+        except (ValueError, IndexError) as e:
+            out = self.strings["phtest_error"].format(utils.escape_html(str(e)))
 
-        await utils.answer(message, out)
+        await utils.answer(message, out or self.strings["no_value"])
 
     @loader.command()
     async def phlistcmd(self, message):
@@ -713,15 +721,19 @@ class PlaceholdersMod(loader.Module):
     def _register_placeholders(self):
         for _, _, items in self._groups():
             for name, func, desc in items:
-                utils.register_placeholder(name, func, desc)
+                # Heroku calls bound providers with the current template data.
+                async def provider(module, data=None, callback=func):
+                    return await callback()
+
+                utils.register_placeholder(name, MethodType(provider, self), desc)
 
     async def _fetch_json(self, url, params=None):
         try:
             async with self.session.get(url, params=params) as resp:
                 if resp.status == 200:
                     return await resp.json(content_type=None)
-        except Exception as e:
-            logger.debug(f"Fetch error {url}: {e}")
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            logger.debug("Fetch error %s: %s", url, type(e).__name__)
         return None
 
     async def _get_rates(self):
@@ -731,18 +743,21 @@ class PlaceholdersMod(loader.Module):
             return cached
 
         data = await self._fetch_json("https://open.er-api.com/v6/latest/USD")
-        if data and data.get("result") == "success" and "rates" in data:
+        if isinstance(data, dict) and data.get("result") == "success" and data.get("rates", {}).get("RUB"):
             rates = data["rates"]
             self.cache.set(cache_key, rates)
             return rates
 
         data = await self._fetch_json("https://www.cbr-xml-daily.ru/daily_json.js")
-        if data and "Valute" in data:
+        if isinstance(data, dict) and data.get("Valute", {}).get("USD"):
+            # CBR reports RUB per nominal; normalize to units per USD like the primary API.
+            usd = data["Valute"]["USD"]
+            usd_rub = usd["Value"] / usd["Nominal"]
             rates = {
-                code: v["Value"] / v["Nominal"]
-                for code, v in data["Valute"].items()
+                code: usd_rub * v["Nominal"] / v["Value"]
+                for code, v in data["Valute"].items() if v.get("Value")
             }
-            rates["RUB"] = 1.0
+            rates["RUB"] = usd_rub
             self.cache.set(cache_key, rates)
             return rates
 
@@ -750,7 +765,7 @@ class PlaceholdersMod(loader.Module):
 
     async def _fmt_rate(self, code_from: str, code_to: str, digits: int = 2) -> str:
         rates = await self._get_rates()
-        if not rates or code_from not in rates or code_to not in rates:
+        if not rates or not rates.get(code_from) or not rates.get(code_to):
             return self.strings["rate_unavailable"].format(code_from)
         rate = rates[code_to] / rates[code_from]
         return self.strings["rate_pair"].format(code_from, rate, code_to, digits=digits)
@@ -763,33 +778,38 @@ class PlaceholdersMod(loader.Module):
 
         data = await self._fetch_json(
             "https://api.coingecko.com/api/v3/simple/price",
-            params={"ids": "bitcoin,ethereum,toncoin", "vs_currencies": "rub,usd"},
+            params={"ids": "bitcoin,ethereum,the-open-network,tether", "vs_currencies": "rub,usd"},
         )
-        if not data or "toncoin" not in data:
-            data = await self._crypto_fallback()
+        if not isinstance(data, dict):
+            data = {}
+        if "the-open-network" in data:
+            data["toncoin"] = data.pop("the-open-network")
+        if not all(data.get(coin, {}).get("rub") for coin in ("toncoin", "bitcoin", "ethereum")):
+            await self._crypto_fallback(data)
 
         if data:
             self.cache.set(cache_key, data)
         return data
 
-    async def _crypto_fallback(self):
-        usd_rub = None
+    async def _crypto_fallback(self, data):
+        if not data.get("toncoin", {}).get("rub"):
+            ton = await self._fetch_json(
+                "https://tonapi.io/v2/rates",
+                params={"tokens": "ton", "currencies": "rub,usd"},
+            )
+            try:
+                prices = ton["rates"]["TON"]["prices"]
+                data["toncoin"] = {"rub": prices["RUB"], "usd": prices["USD"]}
+            except (KeyError, TypeError):
+                pass
+
+        if all(data.get(coin, {}).get("rub") for coin in ("bitcoin", "ethereum")):
+            return
         rates = await self._get_rates()
-        if rates and "RUB" in rates:
-            usd_rub = rates["RUB"]
-
-        data = {}
-        ton = await self._fetch_json(
-            "https://tonapi.io/v2/rates",
-            params={"tokens": "ton", "currencies": "rub,usd"},
-        )
-        try:
-            prices = ton["rates"]["TON"]["prices"]
-            data["toncoin"] = {"rub": prices["RUB"], "usd": prices["USD"]}
-        except (KeyError, TypeError):
-            pass
-
+        usd_rub = rates.get("RUB") if rates else None
         for symbol, key in (("BTCUSDT", "bitcoin"), ("ETHUSDT", "ethereum")):
+            if data.get(key, {}).get("rub"):
+                continue
             tick = await self._fetch_json(
                 "https://api.binance.com/api/v3/ticker/price",
                 params={"symbol": symbol},
@@ -803,8 +823,6 @@ class PlaceholdersMod(loader.Module):
             except (KeyError, TypeError, ValueError):
                 pass
 
-        return data or None
-
     async def _get_github(self):
         user = self.config["github_username"]
         if not user:
@@ -815,8 +833,8 @@ class PlaceholdersMod(loader.Module):
         if cached is not None:
             return cached
 
-        data = await self._fetch_json(f"https://api.github.com/users/{user}")
-        if not data or data.get("message"):
+        data = await self._fetch_json(f"https://api.github.com/users/{quote(user, safe='')}")
+        if not isinstance(data, dict) or data.get("message"):
             return {}
 
         result = {
@@ -885,7 +903,7 @@ class PlaceholdersMod(loader.Module):
             (1232, s["zodiac_capricorn"]),
         ]
         for bound, sign in bounds:
-            if md <= bound:
+            if md < bound:
                 return sign
         return s["zodiac_capricorn"]
 
@@ -895,12 +913,23 @@ class PlaceholdersMod(loader.Module):
         if not self.me.premium:
             return self.strings["no_premium"]
 
-        until = self.full_me.full_user.premium_until
-        if not until or until < time.time():
+        promo = self.cache.get("premium_promo")
+        if promo is None:
+            try:
+                promo = await self._client(GetPremiumPromoRequest())
+            except (RPCError, OSError, asyncio.TimeoutError):
+                return self.strings["unknown"]
+            self.cache.set("premium_promo", promo)
+        # UserFull has no premium_until in HerokuTL. Telegram can return a localized
+        # status without a machine-readable date; don't guess an expiry in that case.
+        until = next((e.date for e in promo.status_entities if getattr(e, "date", None)), None)
+        if until is None:
+            return utils.escape_html(promo.status_text) or self.strings["unknown"]
+        end_date = until.astimezone(self.tz)
+        now = datetime.now(self.tz)
+        if end_date <= now:
             return self.strings["premium_expired"]
-
-        end_date = datetime.fromtimestamp(until, tz=self.tz)
-        days_left = (end_date.date() - datetime.now(self.tz).date()).days
+        days_left = (end_date.date() - now.date()).days
         formatted = end_date.strftime("%d.%m.%Y")
         return self.strings["premium_left"].format(formatted, days_left)
 
@@ -908,26 +937,23 @@ class PlaceholdersMod(loader.Module):
         return f"@{self.me.username}" if self.me.username else self.strings["no_value"]
 
     async def get_name(self):
-        return self.me.first_name or self.strings["no_value"]
+        return utils.escape_html(self.me.first_name or self.strings["no_value"])
 
     async def get_surname(self):
-        return self.me.last_name or self.strings["no_value"]
+        return utils.escape_html(self.me.last_name or self.strings["no_value"])
 
     async def get_bio(self):
-        return self.full_me.full_user.about or self.strings["no_bio"]
+        try:
+            full = await self._client.get_fulluser(self.me.id)
+        except (RPCError, OSError, asyncio.TimeoutError, ValueError):
+            return self.strings["unknown"]
+        return utils.escape_html(full.full_user.about or self.strings["no_bio"])
 
     async def get_user_id(self):
         return str(self.me.id)
 
     async def get_phone(self):
-        phone = getattr(self.me, "phone", None)
-        if not phone:
-            try:
-                full = await self._client(GetFullUserRequest(self.me))
-                phone = full.full_user.phone
-            except Exception:
-                phone = None
-        return phone or self.strings["hidden"]
+        return self.me.phone or self.strings["hidden"]
 
     async def get_dc_id(self):
         try:
@@ -938,10 +964,10 @@ class PlaceholdersMod(loader.Module):
     async def get_stars(self):
         try:
             result = await self._client(GetStarsStatusRequest("me"))
-            stars = result.balance.amount if result and result.balance else 0
-            return f"{stars:,}".replace(",", " ") if stars else "0"
-        except Exception:
-            return "0"
+            stars = result.balance.amount
+            return f"{stars:,}".replace(",", " ")
+        except (RPCError, OSError, asyncio.TimeoutError, ValueError):
+            return self.strings["unknown"]
 
     # ==================== Валюты и крипта ====================
 
@@ -967,10 +993,16 @@ class PlaceholdersMod(loader.Module):
         return await self._fmt_rate("RUB", "KZT", 2)
 
     async def get_usdt_to_rub(self):
-        return await self.get_usd_to_rub()
+        rate = (await self._get_crypto()).get("tether", {}).get("rub")
+        if not rate:
+            return self.strings["rate_unavailable"].format("USDT")
+        return self.strings["rate_pair"].format("USDT", rate, "RUB", digits=2)
 
     async def get_rub_to_usdt(self):
-        return await self.get_rub_to_usd()
+        rate = (await self._get_crypto()).get("tether", {}).get("rub")
+        if not rate:
+            return self.strings["rate_unavailable"].format("USDT")
+        return self.strings["rate_pair"].format("RUB", 1 / rate, "USDT", digits=4)
 
     async def get_ton_to_rub(self):
         data = await self._get_crypto()
@@ -1005,7 +1037,7 @@ class PlaceholdersMod(loader.Module):
         rates = await self._get_rates()
         if rates and "RUB" in rates:
             return self.strings["rate_pair"].format("Star", STAR_USD * rates["RUB"], "RUB", digits=2)
-        return "1 Star ≈ 1.98 RUB"
+        return self.strings["rate_generic_unavailable"]
 
     async def get_stars_to_ton(self):
         data = await self._get_crypto()
@@ -1013,10 +1045,13 @@ class PlaceholdersMod(loader.Module):
             ton_usd = data["toncoin"]["usd"]
             if ton_usd > 0:
                 return self.strings["rate_pair"].format("Star", STAR_USD / ton_usd, "TON", digits=4)
-        return "1 Star ≈ 0.006 TON"
+        return self.strings["rate_generic_unavailable"]
 
     async def get_stars_to_usdt(self):
-        return self.strings["rate_pair"].format("Star", STAR_USD, "USDT", digits=3)
+        usd = (await self._get_crypto()).get("tether", {}).get("usd")
+        if not usd:
+            return self.strings["rate_generic_unavailable"]
+        return self.strings["rate_pair"].format("Star", STAR_USD / usd, "USDT", digits=3)
 
     # ==================== Система и сеть ====================
 
@@ -1047,8 +1082,10 @@ class PlaceholdersMod(loader.Module):
 
         for url in test_urls:
             try:
-                start = time.time()
+                start = time.monotonic()
                 async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                    if resp.status != 200:
+                        continue
                     chunk_size = 1024 * 1024
                     total = 0
                     async for chunk in resp.content.iter_chunked(chunk_size):
@@ -1056,9 +1093,9 @@ class PlaceholdersMod(loader.Module):
                         if total >= chunk_size:
                             break
 
-                duration = time.time() - start
-                if duration > 0:
-                    speed_mbps = (total * 8) / (duration * 1024 * 1024)
+                duration = time.monotonic() - start
+                if duration > 0 and total >= chunk_size:
+                    speed_mbps = (total * 8) / (duration * 1_000_000)
                     result = f"≈ {speed_mbps:.1f} Mbps"
                     self.cache.set(cache_key, result)
                     return result
@@ -1085,11 +1122,9 @@ class PlaceholdersMod(loader.Module):
 
     async def get_local_ip(self):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            return ip
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("8.8.8.8", 80))
+                return sock.getsockname()[0]
         except Exception:
             return self.strings["unknown"]
 
@@ -1223,7 +1258,8 @@ class PlaceholdersMod(loader.Module):
 
     async def _get_weather_data(self):
         city = self.config["weather_city"]
-        cache_key = f"weather_{city}"
+        lang = self.strings["weather_lang"]
+        cache_key = ("weather", city, lang, self.config["pressure_unit"], self.config["wind_unit"])
 
         cached = self.cache.get(cache_key)
         if cached:
@@ -1240,16 +1276,15 @@ class PlaceholdersMod(loader.Module):
         }
 
         try:
-            url = f"http://wttr.in/{city}?format=j1&lang=ru"
+            url = f"https://wttr.in/{quote(city, safe='')}?format=j1&lang={lang}"
             async with self.session.get(url) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"wttr.in status {resp.status}")
 
                 data = await resp.json(content_type=None)
-                c = data.get("current_condition", [{}])[0]
-
-                lang_ru_list = c.get("lang_ru", [])
-                condition = lang_ru_list[0].get("value") if lang_ru_list else None
+                c = data["current_condition"][0]
+                localized = c.get(f"lang_{lang}", [])
+                condition = localized[0].get("value") if localized else None
 
                 if not condition:
                     weather_desc = c.get("weatherDesc", [])
@@ -1258,7 +1293,7 @@ class PlaceholdersMod(loader.Module):
                     )
 
                 try:
-                    hpa = float(c.get("pressure", 0))
+                    hpa = float(c.get("pressure"))
                     if self.config["pressure_unit"] == "гПа":
                         pressure_str = self.strings["unit_hpa"].format(f"{hpa:.0f}")
                     else:
@@ -1267,7 +1302,7 @@ class PlaceholdersMod(loader.Module):
                     pressure_str = self.strings["na"]
 
                 try:
-                    kmph = float(c.get("windspeedKmph", 0))
+                    kmph = float(c.get("windspeedKmph"))
                     if self.config["wind_unit"] == "м/с":
                         wind_str = self.strings["unit_ms"].format(f"{kmph * 0.277778:.1f}")
                     else:
@@ -1300,20 +1335,20 @@ class PlaceholdersMod(loader.Module):
         return self.config["crypto_address"]
 
     async def get_card_number(self):
-        return self.config["card_number"]
+        return self.config["card_number"] or self.strings["not_specified"]
 
     async def get_donate_site(self):
         val = self.config["donate_site"]
-        if ":" in val:
-            name, link = val.split(":", 1)
-            return f'<a href="{link.strip()}">{name.strip()}</a>'
-        return val
+        name, _, link = val.partition(":")
+        if link.strip().startswith(("https://", "http://")):
+            return f'<a href="{escape(link.strip())}">{escape(name.strip())}</a>'
+        return escape(val)
 
     async def get_channel(self):
         ch = self.config["channel"]
         if ch.startswith("@"):
-            return f'<a href="https://t.me/{ch[1:]}">{ch}</a>'
-        return ch
+            return f'<a href="https://t.me/{escape(ch[1:])}">{escape(ch)}</a>'
+        return escape(ch)
 
     async def get_social(self):
         return self.config["social_network"]
@@ -1324,6 +1359,8 @@ class PlaceholdersMod(loader.Module):
         return self.config["lastfm_user"] or self.strings["not_specified"]
 
     async def get_now_playing(self):
+        if not self.config["lastfm_user"] or not self.config["lastfm_api_key"]:
+            return self.strings["specify_lastfm"]
         track = await self._get_current_track()
         if not track:
             return self.strings["nothing_playing"]
@@ -1346,7 +1383,7 @@ class PlaceholdersMod(loader.Module):
 
     async def get_lastfm_stats(self):
         user = self.config["lastfm_user"]
-        if not user:
+        if not user or not self.config["lastfm_api_key"]:
             return self.strings["specify_lastfm"]
 
         cache_key = f"lastfm_stats_{user}"
@@ -1365,7 +1402,7 @@ class PlaceholdersMod(loader.Module):
                 "format": "json",
             },
         )
-        if data and "user" in data:
+        if isinstance(data, dict) and data.get("user", {}).get("playcount") is not None:
             result = self.strings["scrobbles"].format(data["user"]["playcount"])
             self.cache.set(cache_key, result)
             return result
@@ -1379,10 +1416,12 @@ class PlaceholdersMod(loader.Module):
 
         cache_key = f"lastfm_track_{user}"
         cached = self.cache.get(cache_key)
-        if cached:
-            return cached
+        if cached is not None and time.monotonic() - cached[0] < 15:
+            return cached[1]
 
         api_key = self.config["lastfm_api_key"]
+        if not api_key:
+            return None
 
         data = await self._fetch_json(
             "https://ws.audioscrobbler.com/2.0/",
@@ -1394,21 +1433,18 @@ class PlaceholdersMod(loader.Module):
                 "limit": 1,
             },
         )
-        tracks = (data or {}).get("recenttracks", {}).get("track", [])
-
-        if tracks:
-            track = tracks[0]
-            now_playing = "@attr" in track and "nowplaying" in track["@attr"]
-
+        if not isinstance(data, dict):
+            return None
+        tracks = data.get("recenttracks", {}).get("track", [])
+        track = tracks[0] if tracks else {}
+        result = None
+        if str(track.get("@attr", {}).get("nowplaying")).lower() == "true":
             result = {
-                "name": track["name"],
-                "artist": track["artist"]["#text"],
-                "now_playing": now_playing,
+                "name": utils.escape_html(track.get("name") or self.strings["unknown"]),
+                "artist": utils.escape_html(track.get("artist", {}).get("#text") or self.strings["unknown"]),
             }
-            self.cache.set(cache_key, result)
-            return result
-
-        return None
+        self.cache.set(cache_key, (time.monotonic(), result))
+        return result
 
     # ==================== GitHub ====================
 
@@ -1433,16 +1469,16 @@ class PlaceholdersMod(loader.Module):
     async def get_random_fact(self):
         data = await self._fetch_json(
             "https://uselessfacts.jsph.pl/api/v2/facts/random",
-            params={"language": "ru"},
+            params={"language": "en"},
         )
         if data and data.get("text"):
-            return self.strings["fact_prefix"].format(data["text"])
+            return self.strings["fact_prefix"].format(utils.escape_html(data["text"]))
         return self.strings["fact_unavailable"]
 
     async def get_quote(self):
         data = await self._fetch_json("https://zenquotes.io/api/random")
         if data and isinstance(data, list) and data[0].get("q"):
-            return self.strings["quote_fmt"].format(data[0]["q"], data[0].get("a", "?"))
+            return self.strings["quote_fmt"].format(utils.escape_html(data[0]["q"]), utils.escape_html(data[0].get("a", "?")))
         return self.strings["quote_unavailable"]
 
     async def get_joke(self):
@@ -1451,36 +1487,37 @@ class PlaceholdersMod(loader.Module):
             params={"type": "single", "safe-mode": ""},
         )
         if data and not data.get("error") and data.get("joke"):
-            return self.strings["joke_prefix"].format(data["joke"])
+            return self.strings["joke_prefix"].format(utils.escape_html(data["joke"]))
         return self.strings["joke_unavailable"]
 
     async def get_advice(self):
         data = await self._fetch_json("https://api.adviceslip.com/advice")
         slip = (data or {}).get("slip") or {}
         if slip.get("advice"):
-            return self.strings["advice_prefix"].format(slip["advice"])
+            return self.strings["advice_prefix"].format(utils.escape_html(slip["advice"]))
         return self.strings["advice_unavailable"]
 
     async def get_cat_fact(self):
         data = await self._fetch_json("https://catfact.ninja/fact")
         if data and data.get("fact"):
-            return self.strings["catfact_prefix"].format(data["fact"])
+            return self.strings["catfact_prefix"].format(utils.escape_html(data["fact"]))
         return self.strings["catfact_unavailable"]
 
     async def get_kanye_quote(self):
         data = await self._fetch_json("https://api.kanye.rest")
         if data and data.get("quote"):
-            return self.strings["kanye_prefix"].format(data["quote"])
+            return self.strings["kanye_prefix"].format(utils.escape_html(data["quote"]))
         return self.strings["quote_unavailable"]
 
     async def get_affirmation(self):
         data = await self._fetch_json("https://www.affirmations.dev/")
         if data and data.get("affirmation"):
-            return self.strings["affirmation_prefix"].format(data["affirmation"])
+            return self.strings["affirmation_prefix"].format(utils.escape_html(data["affirmation"]))
         return self.strings["affirmation_unavailable"]
 
     # ==================== Lifecycle ====================
 
     async def on_unload(self):
         utils.unregister_placeholders(type(self).__name__)
-        await self.session.close()
+        if self.session is not None:
+            await self.session.close()

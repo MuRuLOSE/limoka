@@ -9,8 +9,10 @@
 
 from .. import loader, utils
 import json
-import os
+from io import BytesIO, TextIOWrapper
 
+
+@loader.tds
 class UserIDParserMod(loader.Module):
     """Парсер ID, имени, фамилии и юзернейма пользователей с выбором формата файла"""
     strings = {
@@ -31,7 +33,7 @@ class UserIDParserMod(loader.Module):
 
     async def formatparscmd(self, message):
         """Устанавливает формат файла: json, txt или html"""
-        args = utils.get_args_raw(message)
+        args = utils.get_args_raw(message).strip()
         if args and args.lower() in ["json", "txt", "html"]:
             self.file_format = args.lower()
             self.db.set("UserParser", "file_format", self.file_format)
@@ -41,12 +43,12 @@ class UserIDParserMod(loader.Module):
 
     async def userparscmd(self, message):
         """Собирает информацию о пользователях из чата и сохраняет в файл"""
-        chat = message.chat
-        if not chat:
+        chat = await message.get_chat()
+        if not chat or message.is_private:
             await message.edit("<emoji document_id=5210952531676504517>❌</emoji> <b>Это не чат!</b>")
             return
         user_data = []
-        async for user in self.client.iter_participants(chat.id):
+        async for user in self.client.iter_participants(chat):
             user_info = {
                 "id": user.id,
                 "username": user.username or "None",
@@ -58,14 +60,12 @@ class UserIDParserMod(loader.Module):
         chat_id = chat.id
         chat_info = f"Чат: {chat_title}\nID чата: {chat_id}"
         file_format = self.file_format
-        if file_format == "json":
-            file_path = "user_data.json"
-            with open(file_path, "w", encoding="utf-8") as f:
+        file = BytesIO()
+        file.name = f"user_data.{file_format}"
+        with TextIOWrapper(file, encoding="utf-8") as f:
+            if file_format == "json":
                 json.dump(user_data, f, indent=4, ensure_ascii=False)
-            caption = f"Список пользователей из чата (JSON):\n{chat_info}"
-        elif file_format == "txt":
-            file_path = "user_data.txt"
-            with open(file_path, "w", encoding="utf-8") as f:
+            elif file_format == "txt":
                 f.write(f"{chat_info}\n\n")
                 for user in user_data:
                     f.write(
@@ -74,13 +74,10 @@ class UserIDParserMod(loader.Module):
                         f"Имя: {user['first_name']}, "
                         f"Фамилия: {user['last_name']}\n"
                     )
-            caption = f"Список пользователей из чата (TXT):\n{chat_info}"
-        elif file_format == "html":
-            file_path = "user_data.html"
-            with open(file_path, "w", encoding="utf-8") as f:
+            elif file_format == "html":
                 f.write(f"""
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -140,7 +137,7 @@ class UserIDParserMod(loader.Module):
 </head>
 <body>
     <h1 class="bold">Список пользователей из чата</h1>
-    <p><strong>Чат:</strong> <span class="italic">{chat_title}</span></p>
+    <p><strong>Чат:</strong> <span class="italic">{utils.escape_html(chat_title)}</span></p>
     <p><strong>ID чата:</strong> <span class="underline">{chat_id}</span></p>
     <table>
         <tr>
@@ -154,9 +151,9 @@ class UserIDParserMod(loader.Module):
                     f.write(f"""
         <tr>
             <td class="bold">{user['id']}</td>
-            <td class="italic">{user['username']}</td>
-            <td class="underline">{user['first_name']}</td>
-            <td class="highlight">{user['last_name']}</td>
+            <td class="italic">{utils.escape_html(user['username'])}</td>
+            <td class="underline">{utils.escape_html(user['first_name'])}</td>
+            <td class="highlight">{utils.escape_html(user['last_name'])}</td>
         </tr>
 """)
                 f.write("""
@@ -164,10 +161,10 @@ class UserIDParserMod(loader.Module):
 </body>
 </html>
 """)
-            caption = f"Список пользователей из чата (HTML):\n{chat_info}"
-        else:
-            await message.edit("<emoji document_id=5274099962655816924>❗️</emoji> <b>Неверный формат файла! Укажите 'json', 'txt' или 'html' с помощью команды .formatpars.</b>")
-            return
-        await self.client.send_file("me", file_path, caption=caption)
-        os.remove(file_path)
+            else:
+                return await utils.answer(message, self.strings["invalid_format"])
+            f.flush()
+            file.seek(0)
+            caption = f"Список пользователей из чата ({file_format.upper()}):\n{utils.escape_html(chat_info)}"
+            await self.client.send_file("me", file, caption=caption)
         await message.edit("<emoji document_id=5206607081334906820>✔️</emoji> <b>Успешно!</b>")

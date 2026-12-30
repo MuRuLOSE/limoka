@@ -13,10 +13,33 @@
 # meta developer: @pymodule
 # meta fhsdesc: tool, tools, qr
 
+import asyncio
+import io
+
+from PIL import Image
+
 from .. import loader, utils
-import requests
-import uuid
-import os
+from ..qr import DataOverflowError, QRCode
+
+
+def _make_qr(text: str) -> io.BytesIO:
+    code = QRCode()
+    code.add_data(text)
+    matrix = code.get_matrix()
+    width = len(matrix)
+    pixels = bytes(0 if dark else 255 for row in matrix for dark in row)
+    image = Image.frombytes("L", (width, width), pixels)
+    # Use whole pixels per module and keep the quiet zone on all sides.
+    side = 512 // width * width
+    offset = (512 - side) // 2
+    canvas = Image.new("L", (512, 512), 255)
+    canvas.paste(image.resize((side, side), Image.NEAREST), (offset, offset))
+    output = io.BytesIO()
+    output.name = "qr.png"
+    canvas.save(output, "PNG")
+    output.seek(0)
+    return output
+
 
 @loader.tds
 class QRGenMod(loader.Module):
@@ -26,8 +49,7 @@ class QRGenMod(loader.Module):
         "name": "QRGen",
         "generating": "📡 Generating QR for:\n<code>{text}</code>",
         "no_text": "❗ Please provide text or a link to encode",
-        "api_error": "🚫 Error while contacting QR API",
-        "not_image": "⚠️ API did not return an image",
+        "too_long": "🚫 Too much data for a single QR code",
         "ok": "✅ QR code successfully generated",
         "error_with_details": "🚫 Error:\n<code>{error}</code>"
     }
@@ -36,8 +58,7 @@ class QRGenMod(loader.Module):
         "name": "QRGen",
         "generating": "📡 Генерация QR для:\n<code>{text}</code>",
         "no_text": "❗ Укажи текст или ссылку для кодирования",
-        "api_error": "🚫 Ошибка при запросе к QR API",
-        "not_image": "⚠️ API не вернул изображение",
+        "too_long": "🚫 Слишком много данных для одного QR-кода",
         "ok": "✅ QR-код успешно сгенерирован",
         "error_with_details": "🚫 Ошибка:\n<code>{error}</code>"
     }
@@ -49,38 +70,20 @@ class QRGenMod(loader.Module):
         if not text:
             return await utils.answer(message, self.strings("no_text"))
 
-        await utils.answer(message, self.strings("generating").format(text=text))
+        preview = text if len(text) <= 200 else text[:200] + "…"
+        status = await utils.answer(
+            message, self.strings("generating").format(text=utils.escape_html(preview))
+        )
+        try:
+            image = await asyncio.to_thread(_make_qr, text)
+        except (DataOverflowError, ValueError):
+            return await utils.answer(status, self.strings("too_long"))
 
         try:
-            params = {
-                "data": text,
-                "size": "512x512",
-                "ecc": "M",
-                "format": "png",
-                "margin": 10
-            }
-
-            response = requests.get("https://api.qrserver.com/v1/create-qr-code/", params=params, stream=True, timeout=15)
-            if response.status_code != 200:
-                return await utils.answer(message, self.strings("api_error"))
-
-            if not response.headers.get("Content-Type", "").startswith("image/"):
-                return await utils.answer(message, self.strings("not_image"))
-
-            temp_file = f"/tmp/qr_{uuid.uuid4()}.png"
-            with open(temp_file, "wb") as f:
-                for chunk in response.iter_content(8192):
-                    f.write(chunk)
-
-            await message.client.send_file(
-                message.chat_id,
-                temp_file,
-                caption=self.strings("ok"),
-                reply_to=message.id
+            with image:
+                await utils.answer(status, image, caption=self.strings("ok"))
+        except Exception as exc:
+            await utils.answer(
+                status,
+                self.strings("error_with_details").format(error=utils.escape_html(exc)),
             )
-            os.remove(temp_file)
-
-            await message.delete()
-
-        except Exception as e:
-            await utils.answer(message, self.strings("error_with_details").format(error=e))
