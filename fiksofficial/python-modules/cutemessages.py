@@ -13,11 +13,20 @@
 # meta developer: @pymodule
 # meta fhsdesc: fun, cute, message, love
 
+import logging
 import random
 import re
-import logging
+from copy import copy
+
+from herokutl.errors import RPCError
+from herokutl.helpers import add_surrogate, del_surrogate
+from herokutl.tl.types import Message
+
 from .. import loader, utils
-from telethon.tl.types import Message
+
+
+_UWU_TABLE = str.maketrans('рРлЛrRlL', 'вВвВwWwW')
+
 
 @loader.tds
 class CuteMessages(loader.Module):
@@ -131,7 +140,6 @@ class CuteMessages(loader.Module):
             'ru': "аеёиоуыэюяАЕЁИОУЫЭЮЯ",
             'en': "aeiouyAEIOUY"
         }
-        self.letter_pattern = re.compile(r'^\w', re.UNICODE)
         self.cute_actions_map = {
             "ru": ["*обнимает*", "*нежно обнимает*", "*гладит по голове*", "*хихикает*", "*мурлычет*", "*улыбается*", "*подмигивает*", "*машет лапкой*", "*краснеет*", "*прыгает от радости*", "*делает большие глаза*", "*играет с волосами*", "*качает хвостиком*", "*делает милое личико*", "*танцует от счастья*", "*прячется за лапками*", "*радостно вздыхает*"],
             "en": ["*hugs*", "*gentle hug*", "*pats head*", "*giggles*", "*purrs*", "*smiles*", "*winks*", "*waves paw*", "*blushes*", "*jumps with joy*", "*makes big eyes*", "*plays with hair*", "*wags tail*", "*makes cute face*", "*happy dance*", "*hides behind paws*", "*happy sigh*"]
@@ -311,10 +319,10 @@ class CuteMessages(loader.Module):
 
     def _get_frequency_prob(self, key):
         frequency_idx = self.config[key]
-        return {0: 0.10, 1: 0.25, 3: 0.75, 4: 1.00}.get(frequency_idx, 0.50)
+        return (0.10, 0.25, 0.50, 0.75, 1.00)[frequency_idx]
 
     def _is_russian(self, text):
-        return bool(re.search(r'[а-яА-Я]', text))
+        return bool(re.search(r'[а-яА-ЯёЁ]', text))
 
     def _apply_lowercase(self, text):
         if self.config["enable_lowercase"]:
@@ -324,51 +332,37 @@ class CuteMessages(loader.Module):
     def _apply_uwu_speak(self, text):
         if not self.config["enable_uwu_speak"]:
             return text
-        lang = 'ru' if self._is_russian(text) else 'en'
-        if lang == 'ru':
-            text = text.replace('р', 'в').replace('Р', 'В').replace('л', 'в').replace('Л', 'В')
-        else:
-            text = text.replace('r', 'w').replace('R', 'W').replace('l', 'w').replace('L', 'W')
-        return text
+        return text.translate(_UWU_TABLE)
 
     def _apply_uwu_suffixes(self, text):
         if not self.config["enable_uwu_suffixes"]:
             return text
         prob = self._get_frequency_prob("uwu_suffixes_frequency")
         if random.random() < prob:
-            return text + " " + random.choice(self.uwu_suffixes)
+            return text + " " + random.choice(self.uwu_suffixes).lstrip()
         return text
 
     def _apply_stuttering(self, text):
         if not self.config["enable_stuttering"]:
             return text
         prob = self._get_frequency_prob("stuttering_frequency")
-        words = text.split()
-        new_words = []
-        for word in words:
-            if random.random() < prob and self.letter_pattern.match(word):
-                new_words.append(word[0] + '-' + word)
-            else:
-                new_words.append(word)
-        return ' '.join(new_words)
+        return re.sub(
+            r'(?<!\S)[^\W\d_]',
+            lambda m: m[0] + '-' + m[0] if random.random() < prob else m[0],
+            text,
+        )
 
     def _apply_vowel_stretching(self, text):
         if not self.config["enable_vowel_stretching"]:
             return text
         prob = self._get_frequency_prob("vowel_stretching_frequency")
         max_length = 3 if self.config["vowel_stretching_max_length"] else 2
-        lang = 'ru' if self._is_russian(text) else 'en'
-        vowels = self.vowels_map[lang]
-        words = text.split()
-        new_words = []
-        for word in words:
-            new_word = word
-            for vowel in vowels:
-                if random.random() < prob and vowel in new_word:
-                    count = random.randint(1, max_length)
-                    new_word = new_word.replace(vowel, vowel * (count + 1))
-            new_words.append(new_word)
-        return ' '.join(new_words)
+        vowels = self.vowels_map['ru'] + self.vowels_map['en']
+        return re.sub(
+            f'[{vowels}]',
+            lambda m: m[0] * random.randint(2, max_length) if random.random() < prob else m[0],
+            text,
+        )
 
     def _apply_cute_actions(self, text):
         if not self.config["enable_cute_actions"]:
@@ -396,16 +390,11 @@ class CuteMessages(loader.Module):
         if not self.config["enable_soft_sign"]:
             return text
         prob = self._get_frequency_prob("soft_sign_frequency")
-        if not self._is_russian(text):
-            return text
-        words = text.split()
-        new_words = []
-        for word in words:
-            if random.random() < prob and word and word[-1] not in self.consonants_ru:
-                new_words.append(word + 'ь')
-            else:
-                new_words.append(word)
-        return ' '.join(new_words)
+        return re.sub(
+            rf'[{self.consonants_ru}]\b',
+            lambda m: m[0] + 'ь' if random.random() < prob else m[0],
+            text, flags=re.IGNORECASE,
+        )
 
     def _apply_classic_effects(self, text):
         if not self.config["enabled"]:
@@ -423,72 +412,81 @@ class CuteMessages(loader.Module):
             return text + " " + effect
         return text
 
-    def _apply_text_borders(self, text):
-        if not self.config["enable_text_borders"]:
-            return text
-        prob = self._get_frequency_prob("text_borders_frequency")
-        if random.random() < prob:
-            border = random.choice(self.text_borders)
-            return border[0] + text + border[1]
-        return text
-
-    def _apply_theme(self, text):
-        theme_idx = self.config["theme_selector"]
-        if theme_idx == 0:  # Random
-            theme_key = random.choice(["pastel", "magical", "nature"])
-        else:
-            theme_key = ["pastel", "magical", "nature"][theme_idx - 1]
-        theme = self.themes[theme_key]
+    def _borders(self):
+        left = right = ""
+        if self.config["enable_text_borders"] and random.random() < self._get_frequency_prob("text_borders_frequency"):
+            left, right = random.choice(self.text_borders)
         if random.random() < 0.1:
-            return random.choice(theme["prefix"]) + " " + text + " " + random.choice(theme["suffix"])
-        return text
+            theme_idx = self.config["theme_selector"]
+            names = ("pastel", "magical", "nature")
+            theme = self.themes[names[theme_idx - 1] if theme_idx else random.choice(names)]
+            left = random.choice(theme["prefix"]) + " " + left
+            right += " " + random.choice(theme["suffix"])
+        return left, right
 
-    def make_cute(self, text):
-        try:
-            original = text
-            text = self._apply_lowercase(text)
-            text = self._apply_uwu_speak(text)
-            text = self._apply_uwu_suffixes(text)
-            text = self._apply_stuttering(text)
-            text = self._apply_vowel_stretching(text)
-            text = self._apply_cute_actions(text)
-            text = self._apply_cute_punctuation(text)
-            text = self._apply_soft_sign(text)
-            text = self._apply_classic_effects(text)
-            text = self._apply_text_borders(text)
-            text = self._apply_theme(text)
-            return text
-        except Exception as e:
-            logging.error(f"CuteMessages error: {str(e)}")
-            return self.strings.get("ERROR_MESSAGE_CUTE", "Oopsie! 🥺 Something went wrong... Here's the original: {original}").format(original=original)
+    def _style_words(self, text):
+        text = self._apply_lowercase(text)
+        text = self._apply_uwu_speak(text)
+        text = self._apply_soft_sign(text)
+        text = self._apply_vowel_stretching(text)
+        text = self._apply_stuttering(text)
+        return self._apply_cute_punctuation(text)
 
-    @loader.watcher(out=True)
+    def make_cute(self, text, entities=None):
+        left, right = self._borders()
+        if entities:
+            # Only transform plain spans. Keep nested formatting, URLs and code intact.
+            source = add_surrogate(text)
+            start = 0
+            shift = len(add_surrogate(left))
+            parts = []
+            for entity in entities:
+                if entity.offset > start:
+                    plain = source[start:entity.offset]
+                    styled = self._style_words(del_surrogate(plain))
+                    shift += len(add_surrogate(styled)) - len(plain)
+                    parts.append(styled)
+                end = entity.offset + entity.length
+                if end > start:
+                    parts.append(del_surrogate(source[max(start, entity.offset):end]))
+                    start = end
+                entity.offset += shift
+            parts.append(self._style_words(del_surrogate(source[start:])))
+            text = "".join(parts)
+        else:
+            text = self._style_words(text)
+        text = self._apply_uwu_suffixes(text)
+        text = self._apply_cute_actions(text)
+        return left + self._apply_classic_effects(text) + right
+
+    @loader.watcher("only_messages", "out", "no_forwards", "no_inline")
     async def watcher(self, message: Message):
-        if not self.config["enabled"]:
+        if not self.config["enabled"] or not message.out or not message.raw_text:
             return
-        if self.config["ignore_dot_commands"] and message.text.startswith(self.get_prefix()):
+        text = message.raw_text
+        if self.config["ignore_dot_commands"] and text.lstrip().startswith((".", *self.get_prefixes())):
             return
-        if not message.text:
+        entities = [copy(entity) for entity in message.entities] if message.entities else None
+        cute_text = self.make_cute(text, entities)
+        if cute_text == text or len(cute_text) > 4096:
             return
         try:
-            cute_text = self.make_cute(message.text)
-            await message.edit(cute_text)
-        except Exception as e:
-            logging.warning(f"Failed to edit message: {e}")
+            await message.edit(cute_text, parse_mode=(lambda t: (t, entities)) if entities else None)
+        except RPCError as e:
+            logging.warning("CuteMessages: failed to edit message: %s", e)
 
-    @loader.command(
-        doc="Toggle CuteMessages on or off.",
-        ru_doc="Включение или выключение CuteMessages.",
-    )
-    @loader.command()
+    @loader.command(ru_doc="Включение или выключение CuteMessages.")
     async def cutemessages(self, message: Message):
         """Toggle CuteMessages on or off."""
-        self.config["enabled"] = not self.config["enabled"]
-        await message.edit(self.strings["ENABLED" if self.config["enabled"] else "DISABLED"])
+        args = utils.get_args_raw(message).strip().lower()
+        if args == "settings":
+            return await self.cutemessages_settings(message)
+        if args not in ("", "on", "off"):
+            return await utils.answer(message, self.strings["INVALID_SETTING"])
+        self.config["enabled"] = args == "on" if args else not self.config["enabled"]
+        await utils.answer(message, self.strings["ENABLED" if self.config["enabled"] else "DISABLED"])
 
-    @loader.command(
-        doc="View and modify settings for CuteMessages.",
-        ru_doc="Просмотр и изменение настроек CuteMessages.",
-    )
+    @loader.command(ru_doc="Просмотр и изменение настроек CuteMessages.")
     async def cutemessages_settings(self, message: Message):
-        await self.invoke("config", "CuteMessages", peer=message.peer_id)
+        """View and modify settings for CuteMessages."""
+        await self.invoke("config", "CuteMessages", message=message, edit=message.out)
