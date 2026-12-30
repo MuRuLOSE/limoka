@@ -35,7 +35,6 @@ async def send_file(session, file_path, caption=None):
         data.add_field('document', f, filename=os.path.basename(file_path))
         if caption:
             data.add_field('caption', caption)
-            data.add_field('parse_mode', 'Markdown')
         async with session.post(url, data=data) as response:
             return await response.json()
 
@@ -44,8 +43,19 @@ async def main():
     commit_message = subprocess.check_output(['git', 'log', '-1', '--pretty=%B']).decode().strip()
     commit_date = subprocess.check_output(['git', 'log', '-1', '--pretty=%ci']).decode().strip()
     commit_hash = subprocess.check_output(['git', 'rev-parse', '--short=6', 'HEAD']).decode().strip()
-    commit_url = f"https://github.com/MuRuLOSE/limoka/commit/{subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip()}"
-    message = f"Commit Date: {commit_date}, Commit Message: {commit_message}, Commit Hash: [`{commit_hash}`]({commit_url})"
+    commit_url = (
+    "https://github.com/MuRuLOSE/limoka/commit/"
+    + subprocess.check_output(
+        ['git', 'rev-parse', 'HEAD']
+    ).decode().strip()
+)
+
+    message = (
+        f"Commit Date: {commit_date}\n"
+        f"Commit Message: {commit_message}\n"
+        f"Commit Hash: {commit_hash}\n"
+        f"Commit URL: {commit_url}"
+    )
 
     # Create zip
     subprocess.run(['git', 'archive', '--format=zip', '--output=repository-original.zip', 'HEAD'])
